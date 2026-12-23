@@ -57,7 +57,7 @@ extern "C" {
 #define SSR_ARENA_BYTES 0x800000u       /* the arena: 2 MiB for the calls (blobs up to about 1.9 MiB), the rest the DSP's heap (apps_mem) */
 #define SSR_CALL_BYTES 0x200000u
 #define SSR_BOUNCE 0x10000u             /* normal memory the pack is read through */
-#define SSR_LIBRARY_PATH "/vendor/dsp/adsp;/vendor/dsp;/vendor/lib/rfsa/adsp;/odm/lib/rfsa/adsp;/vendor/dsp/sensors"
+#define SSR_LIBRARY_PATH "/vendor/dsp/adsp;/vendor/dsp;/vendor/lib/rfsa/adsp;/odm/lib/rfsa/adsp;/vendor/dsp/sensors;/vendor/etc/sensors/config;/mnt/vendor/persist/sensors/registry/registry"
 #define SSR_LIBRARY_PATH_FILE "/.pagani/library_path"   /* in the pack: overrides it (Android's own ADSP_LIBRARY_PATH) */
 #define SSR_PACK_WAIT_MS 240000u        /* longest wait for the Data volume before going on with an empty pack */
 
@@ -149,9 +149,11 @@ typedef struct {
     int32_t result;
     uint32_t out_length;
     uint32_t next_failures;
-    char library_path[192];
+    char library_path[256];
     unsigned budget, open_lines, missing_lines, summary_lines;
     int summary_due;
+    char last_missing[SSP_PATH];
+    uint32_t last_missing_repeats;
     SsrStatus status;
     char line[240];
 } SsrCore;

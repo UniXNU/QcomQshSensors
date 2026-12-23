@@ -33,9 +33,9 @@ enum {
     kBudget = 40, kOpenLines = 32, kMissingLines = 64, kSummaries = 6,
     kSummaryMs = 10000,                /* the DSP quiet this long after some work: one summary line */
     kErrorLength = 64,
-    /* ephemeral in-RAM overlay (never touches disk) */
-    kOvSlots = 512,
-    kOvBlocks = 1024,
+    /* ephemeral in-RAM overlay (never touches disk; sized for 311+ compiled sns_registry files) */
+    kOvSlots = 1024,
+    kOvBlocks = 4096,
     kOvBlockBytes = 512,
     kOvMaxFile = kOvBlocks * kOvBlockBytes,
     kBlockFree = 0xFFFFu,
@@ -454,15 +454,27 @@ static int32_t ram_write(SsrRamFs *fs, SsrOvEntry *ov, uint64_t pos, const uint8
     return SSR_OK;
 }
 
-static void seed_soc0_fallback(SsrCore *c)
+static void seed_runtime_defaults(SsrCore *c)
 {
-    /* Provide read-only SM8550 (Kalama / MTP) /sys/devices/soc0 defaults when pack.bin omits them,
-     * preventing ADSP sensor_process (sns_registry_sensor) from looping on stat(/sys/devices/soc0/hw_platform)
-     * and crashing the PD. Any entry already present in pack.bin or the RAM overlay takes precedence. */
+    /* Provide read-only SM8550 (Kalama / MTP) /sys/devices/soc0 defaults and writable
+     * /mnt/vendor/persist/sensors/registry/registry + /vendor/etc/sensors/config overlay directories
+     * when pack.bin omits them, preventing ADSP sensor_process (sns_registry_sensor) from failing
+     * stat() retries on hw_platform or the persist registry output directory and crashing the PD.
+     * Any entry already present in pack.bin or the RAM overlay takes precedence. */
     static const char *const kDirs[] = {
         "/sys",
         "/sys/devices",
         "/sys/devices/soc0",
+        "/mnt",
+        "/mnt/vendor",
+        "/mnt/vendor/persist",
+        "/mnt/vendor/persist/sensors",
+        "/mnt/vendor/persist/sensors/registry",
+        "/mnt/vendor/persist/sensors/registry/registry",
+        "/vendor",
+        "/vendor/etc",
+        "/vendor/etc/sensors",
+        "/vendor/etc/sensors/config",
     };
     static const struct { const char *path; const char *val; } kFiles[] = {
         {"/sys/devices/soc0/hw_platform",         "MTP\n"},
@@ -482,11 +494,11 @@ static void seed_soc0_fallback(SsrCore *c)
         {"/sys/devices/soc0/pmic_die_revision",   "131073\n"},
     };
     int need = 0;
-    for (unsigned i = 0; i < sizeof kFiles / sizeof kFiles[0]; ++i) {
-        if (ssp_find(&c->pack, kFiles[i].path) < 0 && ram_find(c, kFiles[i].path) < 0) {
-            need = 1;
-            break;
-        }
+    for (unsigned i = 0; !need && i < sizeof kDirs / sizeof kDirs[0]; ++i) {
+        if (ssp_find(&c->pack, kDirs[i]) < 0 && ram_find(c, kDirs[i]) < 0) need = 1;
+    }
+    for (unsigned i = 0; !need && i < sizeof kFiles / sizeof kFiles[0]; ++i) {
+        if (ssp_find(&c->pack, kFiles[i].path) < 0 && ram_find(c, kFiles[i].path) < 0) need = 1;
     }
     if (!need) return;
     SsrRamFs *fs = ram_ensure(c);
@@ -526,7 +538,7 @@ static void seed_soc0_fallback(SsrCore *c)
     }
     if (ordinary(c)) {
         SntText t;
-        begin(c, &t, "seeded /sys/devices/soc0 defaults");
+        begin(c, &t, "seeded soc0 and persist registry defaults");
         end(c);
     }
 }
@@ -608,6 +620,13 @@ static void missing(SsrCore *c, const char *what, const char *path)
     if (!c->status.note[0]) {
         snt_start(&t, c->status.note, sizeof c->status.note);
         snt_str(&t, path);
+    }
+    if (same(c->last_missing, path)) {
+        c->last_missing_repeats++;
+        if (c->cfg.log < 2 && c->last_missing_repeats > 2) return;
+    } else {
+        copy_str(c->last_missing, sizeof c->last_missing, path);
+        c->last_missing_repeats = 1;
     }
     if (rationed(c, &c->missing_lines, kMissingLines)) {
         begin(c, &t, what);
@@ -1641,7 +1660,12 @@ static void forget_session(SsrCore *c)
 {
     for (uint32_t i = 0; i < SSR_FILES; ++i) c->file[i].used = 0;
     for (uint32_t i = 0; i < SSR_DIRS; ++i) c->dir[i].used = 0;
-    if (c->ram_fs) ram_reset((SsrRamFs *)c->ram_fs);
+    if (c->ram_fs) {
+        ram_reset((SsrRamFs *)c->ram_fs);
+        seed_runtime_defaults(c);
+    }
+    c->last_missing[0] = 0;
+    c->last_missing_repeats = 0;
     c->heap_used = 0;
     c->rctx = 0;
     c->result = -1;
@@ -1831,7 +1855,7 @@ int ssr_core_step(SsrCore *c)
         } else {
             empty_pack(c, rc == SsrPackAbsent ? "no such file" : "unreadable");
         }
-        seed_soc0_fallback(c);
+        seed_runtime_defaults(c);
         c->pack_done = 1;
         c->status.stage = SsrStPack;
         c->phase = PhaseAttach;

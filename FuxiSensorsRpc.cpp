@@ -83,7 +83,7 @@ void waitFor(void *, uint32_t ms) {
     gPending = 0;
     IOLockUnlock(gLock);
 }
-void trace(void *, const char *line) { if (line) { IOLog("[sensors] %s\n", line); } }
+void trace(void *, const char *line) { if (line) { IOLog("%s\n", line); } }
 void publish(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
 
 uint32_t smmuRd(void *ctx, unsigned o) { return *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(ctx) + o); }
