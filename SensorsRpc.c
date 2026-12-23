@@ -454,6 +454,83 @@ static int32_t ram_write(SsrRamFs *fs, SsrOvEntry *ov, uint64_t pos, const uint8
     return SSR_OK;
 }
 
+static void seed_soc0_fallback(SsrCore *c)
+{
+    /* Provide read-only SM8550 (Kalama / MTP) /sys/devices/soc0 defaults when pack.bin omits them,
+     * preventing ADSP sensor_process (sns_registry_sensor) from looping on stat(/sys/devices/soc0/hw_platform)
+     * and crashing the PD. Any entry already present in pack.bin or the RAM overlay takes precedence. */
+    static const char *const kDirs[] = {
+        "/sys",
+        "/sys/devices",
+        "/sys/devices/soc0",
+    };
+    static const struct { const char *path; const char *val; } kFiles[] = {
+        {"/sys/devices/soc0/hw_platform",         "MTP\n"},
+        {"/sys/devices/soc0/soc_id",              "519\n"},
+        {"/sys/devices/soc0/machine",             "KALAMA\n"},
+        {"/sys/devices/soc0/chip_id",             "SM_KAILUA\n"},
+        {"/sys/devices/soc0/family",              "Snapdragon\n"},
+        {"/sys/devices/soc0/platform_subtype",    "Unknown\n"},
+        {"/sys/devices/soc0/platform_subtype_id", "0\n"},
+        {"/sys/devices/soc0/platform_version",    "65536\n"},
+        {"/sys/devices/soc0/raw_id",              "458\n"},
+        {"/sys/devices/soc0/raw_version",         "2\n"},
+        {"/sys/devices/soc0/revision",            "2.0\n"},
+        {"/sys/devices/soc0/sku",                 "KALAMA-1-AB\n"},
+        {"/sys/devices/soc0/foundry_id",          "1\n"},
+        {"/sys/devices/soc0/pmic_model",          "65610\n"},
+        {"/sys/devices/soc0/pmic_die_revision",   "131073\n"},
+    };
+    int need = 0;
+    for (unsigned i = 0; i < sizeof kFiles / sizeof kFiles[0]; ++i) {
+        if (ssp_find(&c->pack, kFiles[i].path) < 0 && ram_find(c, kFiles[i].path) < 0) {
+            need = 1;
+            break;
+        }
+    }
+    if (!need) return;
+    SsrRamFs *fs = ram_ensure(c);
+    if (!fs) return;
+    for (unsigned i = 0; i < sizeof kDirs / sizeof kDirs[0]; ++i) {
+        if (ssp_find(&c->pack, kDirs[i]) >= 0 || ram_find(c, kDirs[i]) >= 0) continue;
+        const int slot = ram_alloc_slot(fs);
+        if (slot < 0) return;
+        SsrOvEntry *ov = &fs->slots[slot];
+        ov->state = OvActive;
+        ov->flags = SSP_DIRECTORY;
+        ov->head = (uint16_t)kBlockEnd;
+        ov->open_refs = 0;
+        ov->size = 0;
+        ov->mtime = kDefaultMtime;
+        copy_str(ov->path, sizeof ov->path, kDirs[i]);
+    }
+    for (unsigned i = 0; i < sizeof kFiles / sizeof kFiles[0]; ++i) {
+        if (ssp_find(&c->pack, kFiles[i].path) >= 0 || ram_find(c, kFiles[i].path) >= 0) continue;
+        const int slot = ram_alloc_slot(fs);
+        if (slot < 0) return;
+        SsrOvEntry *ov = &fs->slots[slot];
+        ov->state = OvActive;
+        ov->flags = 0;
+        ov->head = (uint16_t)kBlockEnd;
+        ov->open_refs = 0;
+        ov->size = 0;
+        ov->mtime = kDefaultMtime;
+        copy_str(ov->path, sizeof ov->path, kFiles[i].path);
+        uint32_t len = 0;
+        while (kFiles[i].val[len]) len++;
+        if (ram_write(fs, ov, 0, (const uint8_t *)kFiles[i].val, len) != SSR_OK) {
+            ram_free_blocks(fs, ov);
+            ov->state = OvFree;
+            ov->path[0] = 0;
+        }
+    }
+    if (ordinary(c)) {
+        SntText t;
+        begin(c, &t, "seeded /sys/devices/soc0 defaults");
+        end(c);
+    }
+}
+
 static int32_t ram_trunc(SsrRamFs *fs, SsrOvEntry *ov, uint32_t new_size)
 {
     if (new_size == 0) {
@@ -1754,6 +1831,7 @@ int ssr_core_step(SsrCore *c)
         } else {
             empty_pack(c, rc == SsrPackAbsent ? "no such file" : "unreadable");
         }
+        seed_soc0_fallback(c);
         c->pack_done = 1;
         c->status.stage = SsrStPack;
         c->phase = PhaseAttach;
