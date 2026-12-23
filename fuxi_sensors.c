@@ -105,6 +105,12 @@ fuxi_sensors_display_power(int on)
     fuxi_rtw_set_display(&gRtw, on, fs_now_ms(NULL));
 }
 
+int
+fuxi_sensors_sleep_should_wake(void)
+{
+    return 0;
+}
+
 static void
 fs_trace(void *context, const char *line)
 {
