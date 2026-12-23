@@ -35,6 +35,7 @@ typedef struct QcomQshQrtrPort QcomQshQrtrPort;
 typedef void (*QcomQshQrtrReceive)(void *context, uint32_t node, uint32_t from_port, const uint8_t *data, uint32_t length);
 typedef void (*QcomQshQrtrServerNotify)(void *context);
 extern QcomQshQrtrPort *qcom_qsh_qrtr_open_client(QcomQshQrtrReceive receive, void *context);
+extern uint32_t qcom_qsh_qrtr_port_number(const QcomQshQrtrPort *port);
 extern int qcom_qsh_qrtr_send(QcomQshQrtrPort *port, uint32_t node, uint32_t dst_port, const void *data, uint32_t length);
 extern int qcom_qsh_qrtr_find_service(uint32_t service, uint32_t *node, uint32_t *port, uint32_t *instance, uint32_t *generation);
 extern int qcom_qsh_qrtr_watch(QcomQshQrtrServerNotify notify, void *context);
@@ -714,7 +715,7 @@ fuxi_sensors_start(void)
         };
         sns_core_init(gCore, &kOps, &gConfig);
         printf("[sensors] qrtr ports=%u first=%#x watching service 0x190\n",
-            opened, sheng_qrtr_port_number(gPort[0]));
+            opened, qcom_qsh_qrtr_port_number(gPort[0]));
     }
 
     thread_t thread = NULL;
