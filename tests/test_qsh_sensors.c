@@ -10,6 +10,7 @@
  *   - Raise-to-Wake state machine with proximity pocket rejection (FuxiRaiseToWakeCore.h) */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -19,13 +20,18 @@
 #include "../SensorsOrient.h"
 #include "../SensorsPack.h"
 #include "../SensorsHid.h"
+#include "../SensorsRpc.h"
 #include "../QshPosition.h"
 #include "../FuxiRaiseToWakeCore.h"
 #include "../fuxi_sensors_hid.h"
 
-/* Host mock for kernel mach_absolute_time() (19.2 MHz ticks). */
-static uint64_t g_mock_ticks = 19200000ULL;
+/* Host mock for kernel mach_absolute_time() + absolutetime_to_nanoseconds() at 24 MHz (SM8550 fuxi). */
+static uint64_t g_mock_ticks = 24000000ULL;
+static uint64_t g_mock_hz = 24000000ULL;
 uint64_t mach_absolute_time(void) { return g_mock_ticks; }
+void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result) {
+    if (result) *result = (abstime * 1000000000ULL) / g_mock_hz;
+}
 
 static unsigned g_checks = 0;
 static unsigned g_fails = 0;
@@ -314,13 +320,22 @@ static void test_hid_proximity_als_and_dispatch(void) {
     CHECK(ay == -10000, "accel -1.0g Q16 packs as -10000 (1e-4 g)");
 
     MockHidSink orientSink = {0};
+    g_mock_hz = 24000000ULL;
+    g_mock_ticks = 48000000ULL; /* exactly 2.000000 seconds = 2,000,000 us at 24 MHz */
     fuxi_sensor_hid_set_sink(FUXI_SENSOR_ORIENT, mock_hid_sink, &orientSink);
     fuxi_sensors_hid_orientation(SNO_PORTRAIT);
     CHECK(orientSink.last_len == 10u && orientSink.last[0] == 1u && orientSink.last[1] == (1u << SNO_PORTRAIT),
           "orientation 10-byte HID report with timestamp packed");
+    uint64_t orient_us = 0;
+    for (unsigned b = 0; b < 8; ++b) orient_us |= (uint64_t)orientSink.last[2 + b] << (8 * b);
+    CHECK(orient_us == 2000000ULL, "orient_stamp computes exact microseconds at 24 MHz timebase");
     uint8_t last_o[9] = {0};
     CHECK(fuxi_sensors_hid_orientation_last(last_o) == 1 && last_o[0] == SNO_PORTRAIT,
           "orientation last-reply buffer returns current state");
+
+    size_t dmlen = 0;
+    const uint8_t *dmd = fuxi_sensor_descriptor(FUXI_SENSOR_DEVMOTION, &dmlen);
+    CHECK(dmd != NULL && dmlen > 0, "FUXI_SENSOR_DEVMOTION descriptor is non-NULL");
 
     uint32_t cmd = 0;
     CHECK(sns_hid_spu_method(SNS_HID_SPU_OPEN, 0, 0, NULL) == 0 &&
@@ -332,6 +347,184 @@ static void test_hid_proximity_als_and_dispatch(void) {
     fuxi_sensor_hid_set_sink(FUXI_SENSOR_LIGHT, NULL, NULL);
     fuxi_sensor_hid_set_sink(FUXI_SENSOR_ACCEL, NULL, NULL);
     fuxi_sensor_hid_set_sink(FUXI_SENSOR_ORIENT, NULL, NULL);
+}
+
+typedef struct {
+    SsrCore *core;
+    uint8_t *arena;
+    uint32_t pending_handle;
+    uint32_t pending_sc;
+    uint32_t pending_len;
+    int has_call;
+    int32_t last_result;
+    uint32_t last_out_len;
+    uint8_t last_out[4096];
+    void *allocs[8];
+    unsigned alloc_count;
+} MockRpcDsp;
+
+static uint32_t rpc_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rpc_le64(const uint8_t *p) {
+    return (uint64_t)rpc_le32(p) | ((uint64_t)rpc_le32(p + 4) << 32);
+}
+static void rpc_put32(uint8_t *p, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint64_t mock_rpc_now_ms(void *ctx) { (void)ctx; return 1000ULL; }
+static void mock_rpc_wait(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+static void mock_rpc_trace(void *ctx, const char *line) { (void)ctx; (void)line; }
+static void mock_rpc_publish(void *ctx) { (void)ctx; }
+static int mock_rpc_prepare(void *ctx) { (void)ctx; return 0; }
+static int mock_rpc_pack_size(void *ctx, uint64_t *size) { (void)ctx; (void)size; return SsrPackAbsent; }
+static int mock_rpc_pack_read(void *ctx, uint64_t off, void *to, uint32_t len) { (void)ctx; (void)off; (void)to; (void)len; return -1; }
+static void *mock_rpc_alloc(void *ctx, uint32_t bytes) {
+    MockRpcDsp *d = (MockRpcDsp *)ctx;
+    void *p = calloc(1, bytes);
+    if (p && d->alloc_count < 8) d->allocs[d->alloc_count++] = p;
+    return p;
+}
+
+static int mock_rpc_send(void *ctx, const uint8_t *msg, uint32_t len) {
+    MockRpcDsp *d = (MockRpcDsp *)ctx;
+    if (len < 40) return -1;
+    const uint64_t call_ctx = rpc_le64(msg + 8);
+    const uint32_t handle = rpc_le32(msg + 16);
+    const uint32_t sc = rpc_le32(msg + 20);
+    const uint32_t method = (sc >> 24) & 0x1fu;
+    if (handle == 0 && method == 0) {
+        /* remotectl open */
+        rpc_put32(d->arena + 0x800, 99u);
+        rpc_put32(d->arena + 0x804, 0u);
+    } else if (handle == 3 && method == 4) {
+        /* listener next2: capture previous response, inject next call */
+        d->last_result = (int32_t)rpc_le32(d->arena + 0x404);
+        d->last_out_len = rpc_le32(d->arena + 0x408);
+        if (d->last_out_len && d->last_out_len <= sizeof d->last_out) {
+            memcpy(d->last_out, d->arena + 0x10000, d->last_out_len);
+        }
+        if (d->has_call) {
+            rpc_put32(d->arena + 0x800, 0x1234u);
+            rpc_put32(d->arena + 0x804, d->pending_handle);
+            rpc_put32(d->arena + 0x808, d->pending_sc);
+            rpc_put32(d->arena + 0x80c, d->pending_len);
+            d->has_call = 0;
+        } else {
+            uint8_t rsp[12];
+            for (unsigned i = 0; i < 8; ++i) rsp[i] = (uint8_t)(call_ctx >> (8 * i));
+            rpc_put32(rsp + 8, SSR_EINTERRUPTED);
+            ssr_core_receive(d->core, rsp, sizeof rsp);
+            return 0;
+        }
+    }
+    uint8_t rsp[12];
+    for (unsigned i = 0; i < 8; ++i) rsp[i] = (uint8_t)(call_ctx >> (8 * i));
+    rpc_put32(rsp + 8, 0u);
+    ssr_core_receive(d->core, rsp, sizeof rsp);
+    return 0;
+}
+
+static uint32_t pack_std_call(uint8_t *blob, const uint8_t *const *in_b, const uint32_t *in_n, unsigned in_c,
+                              const uint32_t *out_n, unsigned out_c) {
+    uint32_t at = 0;
+    for (unsigned i = 0; i < in_c; ++i) {
+        rpc_put32(blob + at, in_n[i]);
+        at += 4;
+        if (in_n[i]) {
+            at = (at + 7u) & ~7u;
+            memcpy(blob + at, in_b[i], in_n[i]);
+            at += in_n[i];
+        }
+    }
+    for (unsigned i = 0; i < out_c; ++i) {
+        rpc_put32(blob + at, out_n[i]);
+        at += 4;
+    }
+    return at;
+}
+
+static int32_t invoke_std(MockRpcDsp *d, uint32_t sc, uint32_t in_len) {
+    d->pending_handle = 1u; /* kLocalStd */
+    d->pending_sc = sc;
+    d->pending_len = in_len;
+    d->has_call = 1;
+    ssr_core_step(d->core); /* dispatches call, computes c->result */
+    d->has_call = 0;
+    ssr_core_step(d->core); /* returns previous result via next2 */
+    return d->last_result;
+}
+
+static void test_sensors_rpc_defaults_and_reconnect(void) {
+    uint8_t *arena = (uint8_t *)calloc(1, SSR_CALL_BYTES);
+    uint8_t *bounce = (uint8_t *)calloc(1, SSR_BOUNCE);
+    SsrCore *core = (SsrCore *)calloc(1, sizeof(SsrCore));
+    CHECK(arena && bounce && core, "allocated SensorsRpc test buffers");
+    MockRpcDsp dsp = {0};
+    dsp.core = core;
+    dsp.arena = arena;
+
+    const SsrOps ops = {
+        &dsp, mock_rpc_now_ms, mock_rpc_send, mock_rpc_wait, mock_rpc_trace,
+        mock_rpc_publish, mock_rpc_prepare, mock_rpc_pack_size, mock_rpc_pack_read, mock_rpc_alloc
+    };
+    const SsrConfig cfg = { arena, 0xd0800000ULL, SSR_CALL_BYTES, bounce, 4242u, 4u, 1u };
+    ssr_core_init(core, &ops, &cfg);
+    ssr_core_channel(core, 1);
+    for (int i = 0; i < 8 && core->status.stage != SsrStListen; ++i) ssr_core_step(core);
+    CHECK(core->status.stage == SsrStListen, "SensorsRpc reached PhaseServe (SsrStListen)");
+
+    /* 1. stat(/mnt/vendor/persist/sensors/registry/registry) must succeed as directory (040755). */
+    const char reg_dir[] = "/mnt/vendor/persist/sensors/registry/registry";
+    uint8_t m31[4]; rpc_put32(m31, 31u);
+    const uint8_t *stat_in[2] = { m31, (const uint8_t *)reg_dir };
+    const uint32_t stat_in_n[2] = { 4u, (uint32_t)sizeof reg_dir };
+    const uint32_t stat_out_n[1] = { 96u };
+    uint32_t plen = pack_std_call(arena + 0x1000, stat_in, stat_in_n, 2, stat_out_n, 1);
+    CHECK(invoke_std(&dsp, (31u << 24) | (2u << 16) | (1u << 8), plen) == SSR_OK,
+          "stat(/mnt/vendor/persist/sensors/registry/registry) succeeds on seeded overlay");
+    /* out[0] starts after 4-byte len padded to 8-byte boundary -> offset 8 */
+    CHECK(rpc_le32(dsp.last_out + 8 + 24) == 040755u, "persist registry dir has mode 040755");
+
+    /* 2. fopen(/sys/devices/soc0/hw_platform, "r") succeeds on seeded soc0 fallback. */
+    const char soc_p[] = "/sys/devices/soc0/hw_platform";
+    const char mode_r[] = "r";
+    uint8_t zero4[4] = {0};
+    const uint8_t *open_in[3] = { zero4, (const uint8_t *)soc_p, (const uint8_t *)mode_r };
+    const uint32_t open_in_n[3] = { 4u, (uint32_t)sizeof soc_p, (uint32_t)sizeof mode_r };
+    const uint32_t open_out_n[1] = { 4u };
+    plen = pack_std_call(arena + 0x1000, open_in, open_in_n, 3, open_out_n, 1);
+    CHECK(invoke_std(&dsp, (0u << 24) | (3u << 16) | (1u << 8), plen) == SSR_OK,
+          "fopen(/sys/devices/soc0/hw_platform, r) succeeds");
+
+    /* 3. Create & write a registry file in /mnt/vendor/persist/sensors/registry/registry/test_reg. */
+    const char reg_file[] = "/mnt/vendor/persist/sensors/registry/registry/test_reg";
+    const char mode_w[] = "w";
+    const uint8_t *wopen_in[3] = { zero4, (const uint8_t *)reg_file, (const uint8_t *)mode_w };
+    const uint32_t wopen_in_n[3] = { 4u, (uint32_t)sizeof reg_file, (uint32_t)sizeof mode_w };
+    plen = pack_std_call(arena + 0x1000, wopen_in, wopen_in_n, 3, open_out_n, 1);
+    CHECK(invoke_std(&dsp, (0u << 24) | (3u << 16) | (1u << 8), plen) == SSR_OK,
+          "fopen(..., w) creates registry file inside seeded overlay");
+
+    /* 4. Simulate GLINK channel drop & reconnect (forget_session): seeded defaults MUST survive! */
+    ssr_core_channel(core, 0);
+    ssr_core_step(core);
+    ssr_core_channel(core, 1);
+    for (int i = 0; i < 8 && core->status.stage != SsrStListen; ++i) ssr_core_step(core);
+    CHECK(core->status.stage == SsrStListen, "SensorsRpc re-attached after GLINK channel bounce");
+
+    plen = pack_std_call(arena + 0x1000, stat_in, stat_in_n, 2, stat_out_n, 1);
+    CHECK(invoke_std(&dsp, (31u << 24) | (2u << 16) | (1u << 8), plen) == SSR_OK,
+          "persist registry dir remains seeded after forget_session() channel reconnect");
+    plen = pack_std_call(arena + 0x1000, open_in, open_in_n, 3, open_out_n, 1);
+    CHECK(invoke_std(&dsp, (0u << 24) | (3u << 16) | (1u << 8), plen) == SSR_OK,
+          "soc0 hw_platform remains seeded after forget_session() channel reconnect");
+
+    for (unsigned i = 0; i < dsp.alloc_count; ++i) free(dsp.allocs[i]);
+    free(core);
+    free(bounce);
+    free(arena);
 }
 
 static void test_raise_to_wake_and_pocket_rejection(void) {
@@ -375,6 +568,7 @@ int main(void) {
     test_fixed_and_orientation();
     test_sensor_pack();
     test_hid_proximity_als_and_dispatch();
+    test_sensors_rpc_defaults_and_reconnect();
     test_raise_to_wake_and_pocket_rejection();
 
     if (g_fails) {

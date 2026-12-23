@@ -132,7 +132,7 @@ public:
         const SnsHidKind *spec = kind >= 0 ? sns_hid_kind(static_cast<unsigned>(kind)) : nullptr;
         if (!spec) return false;
         loop = IOWorkLoop::workLoop();
-        reportBuf = IOBufferMemoryDescriptor::withCapacity(32, kIODirectionNone);
+        reportBuf = IOBufferMemoryDescriptor::withCapacity(128, kIODirectionNone);
         if (!loop || !reportBuf) return false;
 
         setProperty("Built-In", kOSBooleanTrue);
@@ -147,6 +147,7 @@ public:
             stampProximityProperties(this);
         }
         if (kind == FUXI_SENSOR_ORIENT) {
+            setProperty("NativeSandboxGrantProcess", "*");
             OSDictionary *plugins = OSDictionary::withCapacity(1);
             OSString *path = OSString::withCString(SNS_HID_SPU_PLUGIN_PATH);
             if (plugins && path) {
@@ -317,6 +318,8 @@ public:
     OSString *getManufacturer() override { return manufacturerStr; }
     OSString *getProduct() override { return productStr; }
     UInt32 getLocationID() override { return 5u; }
+    UInt32 getVendorID() override { return 0u; }
+    UInt32 getProductID() override { return 0u; }
     UInt32 getPrimaryUsagePage() override { return SHENG_ALS_HID_USAGE_PAGE_APPLE_VENDOR; }
     UInt32 getPrimaryUsage() override { return SHENG_ALS_HID_USAGE_ALS; }
 

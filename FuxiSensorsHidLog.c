@@ -8,6 +8,7 @@
 
 extern int printf(const char *, ...);
 extern uint64_t mach_absolute_time(void);
+extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 
 /* Feature report 2: report interval and report latency (us); IOHIDEventDriver writes iOS demand here. */
 #define INTERVAL \
@@ -39,6 +40,12 @@ static const uint8_t kOrient[] = {
     0x95, 0x08, 0x75, 0x08, 0x81, 0x02, 0xc0, 0xc0
 };
 
+/* Device Motion / Compass: AppleVendor 0xff0c/0x08 + interval feature + 87-byte input payload (88 bytes with report ID 1). */
+static const uint8_t kDevMotion[] = {
+    0x06, 0x0c, 0xff, 0x09, 0x08, 0xa1, 0x01, INTERVAL,
+    0x85, 0x01, 0x06, 0x0c, 0xff, 0x09, 0x08, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x57, 0x81, 0x02, 0xc0
+};
+
 const uint8_t *fuxi_sensor_descriptor(int kind, size_t *length)
 {
     const uint8_t *d = NULL;
@@ -50,6 +57,7 @@ const uint8_t *fuxi_sensor_descriptor(int kind, size_t *length)
     case FUXI_SENSOR_LIGHT: d = kAls; n = sizeof kAls; break;
     case FUXI_SENSOR_PROXIMITY: d = kProx; n = sizeof kProx; break;
     case FUXI_SENSOR_ORIENT: d = kOrient; n = sizeof kOrient; break;
+    case FUXI_SENSOR_DEVMOTION: d = kDevMotion; n = sizeof kDevMotion; break;
     default: break;
     }
     if (length) *length = n;
@@ -113,7 +121,7 @@ void fuxi_sensor_hid_feature(int kind, const uint8_t *r, uint32_t length)
     static unsigned logged;
     if (!r) return;
     if (length >= 9 && r[0] == 2) { r++; length--; }
-    if (kind < 0 || kind > FUXI_SENSOR_LIGHT || length < 4) return;
+    if (kind < 0 || (kind > FUXI_SENSOR_LIGHT && kind != FUXI_SENSOR_DEVMOTION) || length < 4) return;
     const uint32_t us = (uint32_t)r[0] | ((uint32_t)r[1] << 8) | ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
     if (logged++ < 40) printf("[sensors] hid demand %s every %u us\n", kNames[kind], us);
     if (gDemand) gDemand((unsigned)kind, us);
@@ -165,9 +173,10 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
         gUnbound++;
     }
 
-    const uint64_t now = mach_absolute_time();
-    if (now >= gNextSummary) {
-        gNextSummary = now + 19200000ull * 30;
+    uint64_t now_ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+    if (now_ns >= gNextSummary) {
+        gNextSummary = now_ns + 30000000000ull;
         printf("[sensors] samples accel %u (%d %d %d) gyro %u mag %u light %u (%d) prox %u (%d) unbound %u\n", gCount[0], gLast[0][0],
                gLast[0][1], gLast[0][2], gCount[1], gCount[2], gCount[3], gLast[3][0], gCount[4], gLast[4][0], gUnbound);
     }
@@ -175,7 +184,9 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
 
 static void orient_stamp(uint8_t out[8])
 {
-    const uint64_t us = mach_absolute_time() * 5 / 96;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t us = ns / 1000ull;
     for (unsigned b = 0; b < 8; ++b) out[b] = (uint8_t)(us >> (8 * b));
 }
 static void orient_send(fuxi_sensor_sink sink, uint8_t bits)
