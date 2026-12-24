@@ -91,6 +91,214 @@ void qcom_qsh_als_set_direct_sink(void (*sink)(uint32_t mlux))
     __atomic_store_n(&gAlsDirectSink, sink, __ATOMIC_RELEASE);
 }
 
+/* ---- Lock-free 512-entry 19.2 MHz QTimer Gyro ring for camera OIS+EIS ---- */
+typedef struct QcomQshGyroRingSlot {
+    uint64_t seq;             /* Seqlock: 0 = empty, odd = writing, even = ((pos >> 9) + 1) << 1 */
+    QcomQshGyroSample sample; /* 24 B -> total slot = 32 B (512 * 32 = 16 KiB) */
+} QcomQshGyroRingSlot;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(QcomQshGyroSample) == 24u, "QcomQshGyroSample ABI must remain 24 bytes");
+_Static_assert(sizeof(QcomQshGyroRingSlot) == 32u, "QcomQshGyroRingSlot must be 32 bytes");
+_Static_assert(QCOM_QSH_GYRO_RING_SIZE == 512u && (QCOM_QSH_GYRO_RING_SIZE & QCOM_QSH_GYRO_RING_MASK) == 0u,
+               "QCOM_QSH_GYRO_RING_SIZE must be power-of-two 512");
+#endif
+
+static QcomQshGyroRingSlot gGyroRing[QCOM_QSH_GYRO_RING_SIZE];
+static uint64_t gGyroWriteCount;
+static QcomQshGyroDirectSinkFn gCamGyroSink;
+static void *gCamGyroSinkCtx;
+static uint32_t gCamGyroSinkSeq;
+static fuxi_sensors_camera_gyro_demand_fn gCamGyroDemandHandler;
+static uint64_t gCamGyroDemandPacked;
+
+static uint64_t pack_cam_gyro_demand(uint32_t interval_us, uint32_t batch_us, int enable)
+{
+    return ((uint64_t)(enable ? 1u : 0u) << 48) |
+           ((uint64_t)(batch_us & 0xffffffu) << 24) |
+           (uint64_t)(interval_us & 0xffffffu);
+}
+
+static int gyro_slot_read(const QcomQshGyroRingSlot *slot, QcomQshGyroSample *out, uint64_t *out_seq)
+{
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        const uint64_t s1 = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0ull) return 0;
+        if ((s1 & 1ull) != 0ull) continue; /* Writer currently modifying this slot. */
+        QcomQshGyroSample tmp;
+        tmp.qtimer_ticks = __atomic_load_n(&slot->sample.qtimer_ticks, __ATOMIC_RELAXED);
+        tmp.wx_q16       = __atomic_load_n(&slot->sample.wx_q16, __ATOMIC_RELAXED);
+        tmp.wy_q16       = __atomic_load_n(&slot->sample.wy_q16, __ATOMIC_RELAXED);
+        tmp.wz_q16       = __atomic_load_n(&slot->sample.wz_q16, __ATOMIC_RELAXED);
+        tmp.status       = __atomic_load_n(&slot->sample.status, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint64_t s2 = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            *out = tmp;
+            if (out_seq) *out_seq = s1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void fuxi_sensors_gyro_push(uint64_t qtimer_ticks, int32_t wx_q16, int32_t wy_q16, int32_t wz_q16, int32_t status)
+{
+    const uint64_t pos = __atomic_load_n(&gGyroWriteCount, __ATOMIC_RELAXED);
+    const uint32_t idx = (uint32_t)(pos & QCOM_QSH_GYRO_RING_MASK);
+    const uint64_t seq_odd = ((pos >> 9) << 1) + 1ull;
+    const uint64_t seq_even = seq_odd + 1ull;
+    const uint32_t norm_status = (status >= 0 && status <= 3) ? (uint32_t)status : 0u;
+    QcomQshGyroRingSlot *slot = &gGyroRing[idx];
+
+    /* Mark slot odd (write-in-progress) strictly BEFORE updating payload fields. */
+    __atomic_store_n(&slot->seq, seq_odd, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&slot->sample.qtimer_ticks, qtimer_ticks, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->sample.wx_q16, wx_q16, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->sample.wy_q16, wy_q16, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->sample.wz_q16, wz_q16, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->sample.status, norm_status, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->seq, seq_even, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGyroWriteCount, pos + 1ull, __ATOMIC_RELEASE);
+
+    /* Invoke optional direct camera sink with a consistent (fn, ctx) snapshot. */
+    QcomQshGyroDirectSinkFn sink = NULL;
+    void *sink_ctx = NULL;
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        const uint32_t s1 = __atomic_load_n(&gCamGyroSinkSeq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1u) != 0u) continue;
+        sink = __atomic_load_n(&gCamGyroSink, __ATOMIC_RELAXED);
+        sink_ctx = __atomic_load_n(&gCamGyroSinkCtx, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&gCamGyroSinkSeq, __ATOMIC_RELAXED) == s1) break;
+        sink = NULL;
+        sink_ctx = NULL;
+    }
+    if (sink) {
+        const QcomQshGyroSample sample = {
+            .qtimer_ticks = qtimer_ticks,
+            .wx_q16 = wx_q16,
+            .wy_q16 = wy_q16,
+            .wz_q16 = wz_q16,
+            .status = norm_status,
+        };
+        sink(sink_ctx, &sample);
+    }
+}
+
+void fuxi_sensors_gyro_ring_reset(void)
+{
+    __atomic_store_n(&gGyroWriteCount, 0ull, __ATOMIC_RELEASE);
+    for (unsigned i = 0u; i < QCOM_QSH_GYRO_RING_SIZE; ++i) {
+        __atomic_store_n(&gGyroRing[i].seq, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGyroRing[i].sample.qtimer_ticks, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGyroRing[i].sample.wx_q16, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGyroRing[i].sample.wy_q16, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGyroRing[i].sample.wz_q16, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGyroRing[i].sample.status, 0u, __ATOMIC_RELAXED);
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void qcom_qsh_gyro_set_camera_sink(QcomQshGyroDirectSinkFn fn, void *ctx)
+{
+    const uint32_t s = __atomic_load_n(&gCamGyroSinkSeq, __ATOMIC_RELAXED) & ~1u;
+    __atomic_store_n(&gCamGyroSinkSeq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&gCamGyroSink, fn, __ATOMIC_RELAXED);
+    __atomic_store_n(&gCamGyroSinkCtx, fn ? ctx : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&gCamGyroSinkSeq, s + 2u, __ATOMIC_RELEASE);
+}
+
+void fuxi_sensors_gyro_set_demand_handler(fuxi_sensors_camera_gyro_demand_fn handler)
+{
+    __atomic_store_n(&gCamGyroDemandHandler, handler, __ATOMIC_RELEASE);
+    if (handler) {
+        const uint64_t packed = __atomic_load_n(&gCamGyroDemandPacked, __ATOMIC_ACQUIRE);
+        if ((packed >> 48) & 1ull) {
+            const uint32_t batch_us = (uint32_t)((packed >> 24) & 0xffffffull);
+            const uint32_t interval_us = (uint32_t)(packed & 0xffffffull);
+            (void)handler(interval_us, batch_us, 1);
+        }
+    }
+}
+
+int qcom_qsh_gyro_camera_demand(uint32_t interval_us, uint32_t batch_us, int enable)
+{
+    uint32_t eff_interval = 0u;
+    uint32_t eff_batch = 0u;
+    const int eff_en = enable ? 1 : 0;
+    if (eff_en) {
+        eff_interval = interval_us ? interval_us : QCOM_QSH_GYRO_CAMERA_DEFAULT_INTERVAL_US;
+        if (eff_interval < QCOM_QSH_GYRO_CAMERA_MIN_INTERVAL_US) {
+            eff_interval = QCOM_QSH_GYRO_CAMERA_MIN_INTERVAL_US;
+        }
+        if (eff_interval > QCOM_QSH_GYRO_CAMERA_MAX_INTERVAL_US) {
+            eff_interval = QCOM_QSH_GYRO_CAMERA_MAX_INTERVAL_US;
+        }
+        eff_batch = batch_us > QCOM_QSH_GYRO_CAMERA_MAX_BATCH_US
+            ? QCOM_QSH_GYRO_CAMERA_MAX_BATCH_US : batch_us;
+    }
+    __atomic_store_n(&gCamGyroDemandPacked, pack_cam_gyro_demand(eff_interval, eff_batch, eff_en), __ATOMIC_RELEASE);
+    fuxi_sensors_camera_gyro_demand_fn handler = __atomic_load_n(&gCamGyroDemandHandler, __ATOMIC_ACQUIRE);
+    if (!handler) {
+        return eff_en ? -19 : 0;
+    }
+    return handler(eff_interval, eff_batch, eff_en);
+}
+
+uint32_t qcom_qsh_gyro_read_window(uint64_t t_start_ticks, uint64_t t_end_ticks,
+                                   QcomQshGyroSample *out, uint32_t max_out)
+{
+    if (!out || max_out == 0u || t_start_ticks > t_end_ticks) return 0u;
+    const uint64_t head = __atomic_load_n(&gGyroWriteCount, __ATOMIC_ACQUIRE);
+    if (head == 0ull) return 0u;
+    const uint64_t available = head < (uint64_t)QCOM_QSH_GYRO_RING_SIZE ? head : (uint64_t)QCOM_QSH_GYRO_RING_SIZE;
+    const uint64_t oldest = head - available;
+    uint32_t copied = 0u;
+    for (uint64_t pos = oldest; pos < head && copied < max_out; ++pos) {
+        const uint64_t expected_seq = ((pos >> 9) + 1ull) << 1;
+        QcomQshGyroSample s;
+        uint64_t got_seq = 0ull;
+        if (!gyro_slot_read(&gGyroRing[pos & QCOM_QSH_GYRO_RING_MASK], &s, &got_seq)) continue;
+        if (got_seq != expected_seq) continue; /* Overwritten by a newer lap during scan. */
+        if (s.qtimer_ticks >= t_start_ticks && s.qtimer_ticks <= t_end_ticks) {
+            out[copied++] = s;
+        }
+    }
+    return copied;
+}
+
+int qcom_qsh_gyro_latest(QcomQshGyroSample *out)
+{
+    if (!out) return 0;
+    for (unsigned retry = 0u; retry < 4u; ++retry) {
+        const uint64_t head = __atomic_load_n(&gGyroWriteCount, __ATOMIC_ACQUIRE);
+        if (head == 0ull) return 0;
+        const uint64_t pos = head - 1ull;
+        const uint64_t expected_seq = ((pos >> 9) + 1ull) << 1;
+        uint64_t got_seq = 0ull;
+        if (gyro_slot_read(&gGyroRing[pos & QCOM_QSH_GYRO_RING_MASK], out, &got_seq) &&
+            got_seq == expected_seq) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+uint32_t qcom_qsh_gyro_sequence(void)
+{
+    return (uint32_t)__atomic_load_n(&gGyroWriteCount, __ATOMIC_ACQUIRE);
+}
+
+#ifdef QCOM_QSH_TEST_HOOKS
+void fuxi_sensors_gyro_test_set_slot_seq(uint32_t slot_idx, uint64_t seq)
+{
+    __atomic_store_n(&gGyroRing[slot_idx & QCOM_QSH_GYRO_RING_MASK].seq, seq, __ATOMIC_RELEASE);
+}
+#endif
+
 void fuxi_sensor_hid_set_sink(int kind, fuxi_sensor_sink sink, void *context)
 {
     if (kind < 0 || kind >= FUXI_SENSOR_HID_KINDS) return;

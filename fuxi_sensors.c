@@ -56,6 +56,7 @@ enum {
     kEvData = 1u << 0,
     kEvServer = 1u << 1,
     kEvDemand = 1u << 2,
+    kEvCamGyro = 1u << 3,
 };
 
 struct fs_slot {
@@ -65,6 +66,9 @@ struct fs_slot {
 
 static volatile uint32_t gStarted, gPending, gDemandDirty;
 static volatile uint32_t gDemand[SNS_HID_KINDS];
+static volatile uint32_t gCamGyroDirty;
+static volatile uint64_t gCamGyroReq;
+static uint64_t gLastHidGyroTs;
 static struct fs_slot *gRing;
 static uint32_t gHead, gTail;
 static volatile uint32_t gDropped, gTooLong;
@@ -221,6 +225,19 @@ on_hid_demand(unsigned kind, uint32_t demand)
 }
 
 static int
+on_camera_gyro_demand(uint32_t interval_us, uint32_t batch_us, int enable)
+{
+    if (gMode < 3u || !gCore) return enable ? PaganiSensorsErrOff : 0;
+    const uint64_t packed = ((uint64_t)(enable ? 1u : 0u) << 48) |
+                            ((uint64_t)(batch_us & 0xffffffu) << 24) |
+                            (uint64_t)(interval_us & 0xffffffu);
+    __atomic_store_n(&gCamGyroReq, packed, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCamGyroDirty, 1u, __ATOMIC_RELEASE);
+    fs_wake(kEvCamGyro);
+    return 0;
+}
+
+static int
 op_send(void *context, unsigned conn, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
     (void)context;
@@ -233,6 +250,13 @@ op_sample(void *context, const SnsSample *s)
 {
     (void)context;
     if (!s) return;
+    if (s->kind == PaganiSensorGyro) {
+        /* Preserve exact native 19.2 MHz QTimer timestamp & Q16.16 ENU rad/s in lock-free ring BEFORE HID dispatch. */
+        fuxi_sensors_gyro_push(s->timestamp, s->value[0], s->value[1], s->value[2], s->status);
+        if (!sns_core_gyro_should_dispatch_hid(gCore, s->timestamp, &gLastHidGyroTs)) {
+            return;
+        }
+    }
     if (s->kind == PaganiSensorProximity) {
         qcom_qsh_proximity_set_state(s->value[0] != 0);
     }
@@ -524,6 +548,16 @@ sensors_thread(void *arg, wait_result_t wr)
                 }
             }
 
+            /* Apply dedicated camera EIS gyro demand (400 Hz override / release). */
+            if (__atomic_exchange_n(&gCamGyroDirty, 0u, __ATOMIC_ACQ_REL)) {
+                const uint64_t packed = __atomic_load_n(&gCamGyroReq, __ATOMIC_ACQUIRE);
+                const int en = (int)((packed >> 48) & 1ull);
+                const uint32_t batch_us = (uint32_t)((packed >> 24) & 0xffffffull);
+                const uint32_t interval_us = (uint32_t)(packed & 0xffffffull);
+                if (!en) gLastHidGyroTs = 0;
+                sns_core_camera_gyro_demand(gCore, interval_us, batch_us, en);
+            }
+
             sns_core_tick(gCore);
         }
 
@@ -720,6 +754,9 @@ fuxi_sensors_start(void)
             .compass = op_compass,
         };
         sns_core_init(gCore, &kOps, &gConfig);
+        if (mode >= 3u) {
+            fuxi_sensors_gyro_set_demand_handler(on_camera_gyro_demand);
+        }
         printf("[sensors] qrtr ports=%u first=%#x watching service 0x190\n",
             opened, qcom_qsh_qrtr_port_number(gPort[0]));
     }
