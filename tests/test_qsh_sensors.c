@@ -356,6 +356,8 @@ typedef struct {
     uint32_t pending_sc;
     uint32_t pending_len;
     int has_call;
+    int inject_stray_before;
+    int inject_stray_after;
     int32_t last_result;
     uint32_t last_out_len;
     uint8_t last_out[4096];
@@ -420,9 +422,23 @@ static int mock_rpc_send(void *ctx, const uint8_t *msg, uint32_t len) {
         }
     }
     uint8_t rsp[12];
+    if (d->inject_stray_before) {
+        const uint64_t stray_ctx = 0xdead0000ULL | SSR_PD_SENSORS;
+        for (unsigned i = 0; i < 8; ++i) rsp[i] = (uint8_t)(stray_ctx >> (8 * i));
+        rpc_put32(rsp + 8, 77u);
+        ssr_core_receive(d->core, rsp, sizeof rsp);
+        d->inject_stray_before = 0;
+    }
     for (unsigned i = 0; i < 8; ++i) rsp[i] = (uint8_t)(call_ctx >> (8 * i));
     rpc_put32(rsp + 8, 0u);
     ssr_core_receive(d->core, rsp, sizeof rsp);
+    if (d->inject_stray_after) {
+        const uint64_t stray_ctx = 0xbeef0000ULL | SSR_PD_SENSORS;
+        for (unsigned i = 0; i < 8; ++i) rsp[i] = (uint8_t)(stray_ctx >> (8 * i));
+        rpc_put32(rsp + 8, 88u);
+        ssr_core_receive(d->core, rsp, sizeof rsp);
+        d->inject_stray_after = 0;
+    }
     return 0;
 }
 
@@ -520,6 +536,27 @@ static void test_sensors_rpc_defaults_and_reconnect(void) {
     plen = pack_std_call(arena + 0x1000, open_in, open_in_n, 3, open_out_n, 1);
     CHECK(invoke_std(&dsp, (0u << 24) | (3u << 16) | (1u << 8), plen) == SSR_OK,
           "soc0 hw_platform remains seeded after forget_session() channel reconnect");
+
+    /* 5. Lock-free SPSC rx_ring: back-to-back stray + real responses in BOTH orders must never overwrite or drop. */
+    const uint32_t stray_before = core->stray;
+    dsp.inject_stray_before = 1;
+    dsp.inject_stray_after = 1;
+    plen = pack_std_call(arena + 0x1000, stat_in, stat_in_n, 2, stat_out_n, 1);
+    CHECK(invoke_std(&dsp, (31u << 24) | (2u << 16) | (1u << 8), plen) == SSR_OK,
+          "lock-free SPSC rx_ring delivers matching response despite stray before and after");
+    CHECK(core->stray >= stray_before + 2u && core->rx_dropped == 0u,
+          "stray responses counted and drained cleanly with zero drops");
+
+    /* 6. SPSC rx_ring wrap-around across > SSR_RX_SLOTS consecutive calls. */
+    int wrap_ok = 1;
+    for (unsigned iter = 0; iter < SSR_RX_SLOTS + 8u; ++iter) {
+        plen = pack_std_call(arena + 0x1000, stat_in, stat_in_n, 2, stat_out_n, 1);
+        if (invoke_std(&dsp, (31u << 24) | (2u << 16) | (1u << 8), plen) != SSR_OK) {
+            wrap_ok = 0;
+            break;
+        }
+    }
+    CHECK(wrap_ok && core->rx_dropped == 0u, "SPSC rx_ring wraps cleanly past SSR_RX_SLOTS with zero drops");
 
     for (unsigned i = 0; i < dsp.alloc_count; ++i) free(dsp.allocs[i]);
     free(core);

@@ -177,11 +177,21 @@ void ssr_core_channel(SsrCore *c, int up)
 
 void ssr_core_receive(SsrCore *c, const uint8_t *data, uint32_t length)
 {
-    if (length < 12) return;
+    if (!c || !data || length < 12) return;
     uint64_t ctx = 0;
     uint32_t value = 0;
     for (unsigned i = 0; i < 8; ++i) ctx |= (uint64_t)data[i] << (8 * i);
     for (unsigned i = 0; i < 4; ++i) value |= (uint32_t)data[8 + i] << (8 * i);
+    const uint32_t head = __atomic_load_n(&c->rx_head, __ATOMIC_RELAXED);
+    const uint32_t tail = __atomic_load_n(&c->rx_tail, __ATOMIC_ACQUIRE);
+    if ((uint32_t)(head - tail) < SSR_RX_SLOTS) {
+        SsrRxSlot *slot = &c->rx_ring[head & (SSR_RX_SLOTS - 1u)];
+        slot->ctx = ctx;
+        slot->value = (int32_t)value;
+        __atomic_store_n(&c->rx_head, head + 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_fetch_add(&c->rx_dropped, 1u, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&c->response_value, (int32_t)value, __ATOMIC_RELEASE);
     __atomic_store_n(&c->response_ctx, ctx, __ATOMIC_RELEASE);
     __atomic_fetch_add(&c->responses, 1u, __ATOMIC_RELEASE);
@@ -224,16 +234,26 @@ static int invoke(SsrCore *c, int kernel, uint32_t handle, uint32_t sc, const Ar
     put32(message + 20, sc);
     put64(message + 24, n ? bus(c, c->cfg.arena_pa + kMeta) : 0);
     put64(message + 32, n ? kPage : 0);
-    uint32_t seen = __atomic_load_n(&c->responses, __ATOMIC_ACQUIRE);
+    {
+        /* Discard any unconsumed stray responses queued before this invoke. */
+        const uint32_t head = __atomic_load_n(&c->rx_head, __ATOMIC_ACQUIRE);
+        const uint32_t tail = __atomic_load_n(&c->rx_tail, __ATOMIC_RELAXED);
+        if (tail != head) {
+            c->stray += (uint32_t)(head - tail);
+            __atomic_store_n(&c->rx_tail, head, __ATOMIC_RELEASE);
+        }
+    }
     if (c->ops->publish) c->ops->publish(CTX);
     if (c->ops->send(CTX, message, sizeof message)) return InvokeRefused;
     const uint64_t since = now(c);
     for (;;) {
-        const uint32_t responses = __atomic_load_n(&c->responses, __ATOMIC_ACQUIRE);
-        if (responses != seen) {
-            seen = responses;
-            if (__atomic_load_n(&c->response_ctx, __ATOMIC_ACQUIRE) == ctx) {
-                *value = __atomic_load_n(&c->response_value, __ATOMIC_ACQUIRE);
+        const uint32_t tail = __atomic_load_n(&c->rx_tail, __ATOMIC_RELAXED);
+        const uint32_t head = __atomic_load_n(&c->rx_head, __ATOMIC_ACQUIRE);
+        if (tail != head) {
+            const SsrRxSlot slot = c->rx_ring[tail & (SSR_RX_SLOTS - 1u)];
+            __atomic_store_n(&c->rx_tail, tail + 1u, __ATOMIC_RELEASE);
+            if (slot.ctx == ctx) {
+                *value = slot.value;
                 return InvokeOk;
             }
             c->stray++;
@@ -1673,6 +1693,7 @@ static void forget_session(SsrCore *c)
     c->next_failures = 0;
     c->tries = 0;
     c->retry_at = 0;
+    __atomic_store_n(&c->rx_tail, __atomic_load_n(&c->rx_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 }
 
 static int attach(SsrCore *c)
