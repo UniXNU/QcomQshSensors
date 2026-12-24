@@ -21,6 +21,10 @@ enum {
     kListBit = 1u << PaganiSensorKinds,
     kOrientIntervalUs = 40000,  /* the accelerometer's slowest rate while the orientation is computed: 25 Hz */
     kMotionMinIntervalUs = 10000,    /* cap iOS motion sensor demand at 100 Hz to avoid 200 Hz flapping */
+    kCameraGyroDefaultIntervalUs = 2500, /* 400 Hz camera EIS gyro default */
+    kCameraGyroMinIntervalUs = 2000,     /* 500 Hz safety ceiling matching pick_rate() 500000 mHz cap */
+    kCameraGyroMaxIntervalUs = 1000000,  /* 1 Hz floor */
+    kCameraGyroMaxBatchUs = 1000000,
     kCompassMotionIntervalUs = 10000,/* 100 Hz accel+gyro while compass is active: matches akm_rotv internal rate */
     kCompassMinIntervalUs = 20000,   /* cap rotv streaming at 50 Hz */
     kCompassMaxIntervalUs = 100000,  /* floor rotv streaming at 10 Hz when demanded */
@@ -103,11 +107,12 @@ static void fail_line(SnsCore *c, unsigned kind, int32_t stage, int32_t error, c
 }
 
 /* ---- requests ---- */
-static int request(SnsCore *c, unsigned conn, const SscSuid *suid, uint32_t msg, const uint8_t *payload, uint32_t length, uint32_t tag)
+static int request_ex(SnsCore *c, unsigned conn, const SscSuid *suid, uint32_t msg, const uint8_t *payload, uint32_t length, uint32_t tag,
+                      int64_t batch_period_us)
 {
     SnsConn *k = &c->conn[conn];
     uint8_t message[160], qmi[200];
-    const uint32_t n = ssc_build_request(message, sizeof message, suid, msg, SSC_DELIVERY_WAKEUP, payload, length, -1);
+    const uint32_t n = ssc_build_request(message, sizeof message, suid, msg, SSC_DELIVERY_WAKEUP, payload, length, batch_period_us);
     uint16_t txn = (uint16_t)(k->next_txn + 1);
     if (!txn) txn = 1;
     const uint32_t q = n ? ssc_build_qmi_request(qmi, sizeof qmi, txn, message, n, 0) : 0;
@@ -128,6 +133,11 @@ static int request(SnsCore *c, unsigned conn, const SscSuid *suid, uint32_t msg,
     k->requests++;
     c->sent++;
     return 0;
+}
+
+static int request(SnsCore *c, unsigned conn, const SscSuid *suid, uint32_t msg, const uint8_t *payload, uint32_t length, uint32_t tag)
+{
+    return request_ex(c, conn, suid, msg, payload, length, tag, -1);
 }
 
 /* ---- the state ---- */
@@ -498,13 +508,14 @@ static int rotv_prereqs_ready(SnsCore *c, uint64_t t)
     return 1;
 }
 
-static void desired(SnsCore *c, unsigned kind, int *want, uint32_t *rate)
+static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uint32_t *batch_us)
 {
     const SnsSensor *s = &c->sensor[kind];
     const int described = s->attr_state == 2;
     uint32_t interval = s->demand_us;
     *want = SNS_OFF;
     *rate = 0;
+    if (batch_us) *batch_us = 0;
     switch (kind) {
     case PaganiSensorAccel:
     case PaganiSensorGyro:
@@ -518,6 +529,17 @@ static void desired(SnsCore *c, unsigned kind, int *want, uint32_t *rate)
         if (c->cfg.compass && (c->compass_demand_us || c->cfg.motion_hz)) {
             const uint32_t comp_us = (kind == PaganiSensorMag) ? kCompassMinIntervalUs : kCompassMotionIntervalUs;
             if (!interval || interval > comp_us) interval = comp_us;
+        }
+        if (kind == PaganiSensorGyro && c->camera_gyro_interval_us) {
+            /* Camera EIS gyro demand bypasses kMotionMinIntervalUs=10000 after HID clamping. */
+            const uint32_t hid_interval = interval;
+            const uint32_t cam_us = c->camera_gyro_interval_us;
+            if (!interval || cam_us < interval) interval = cam_us;
+            if (batch_us && c->camera_gyro_batch_us) {
+                uint32_t b_us = c->camera_gyro_batch_us;
+                if (hid_interval && b_us > hid_interval) b_us = hid_interval;
+                *batch_us = b_us;
+            }
         }
         break;
     case PaganiSensorLight:
@@ -556,6 +578,11 @@ static void desired(SnsCore *c, unsigned kind, int *want, uint32_t *rate)
     *rate = pick_rate(s, interval);
 }
 
+static void desired(SnsCore *c, unsigned kind, int *want, uint32_t *rate)
+{
+    desired_ex(c, kind, want, rate, 0);
+}
+
 static void stream_line(SnsCore *c, unsigned kind, const char *what)
 {
     SnsSensor *s = &c->sensor[kind];
@@ -567,6 +594,10 @@ static void stream_line(SnsCore *c, unsigned kind, const char *what)
     snt_str(&t, what);
     if (s->active == SNS_STREAMING) {snt_str(&t, " hz="); rate_text(&t, s->active_rate);}
     snt_kd(&t, "demand_us", s->demand_us);
+    if (kind == PaganiSensorGyro && c->camera_gyro_interval_us) {
+        snt_kd(&t, "cam_us", c->camera_gyro_interval_us);
+        if (s->active_batch_us) snt_kd(&t, "batch_us", s->active_batch_us);
+    }
     end(c);
 }
 
@@ -587,9 +618,12 @@ static void sensor_answer(SnsCore *c, unsigned kind, uint32_t msg, int ok, int t
         return;
     }
     if (ok) {
-        const int changed = s->active != s->requested || s->active_rate != s->requested_rate;
+        const int changed = s->active != s->requested ||
+                            s->active_rate != s->requested_rate ||
+                            s->active_batch_us != s->requested_batch_us;
         s->active = s->requested;
         s->active_rate = s->requested_rate;
+        s->active_batch_us = s->requested_batch_us;
         s->tries = 0;
         if (s->active && (changed || !s->active_since)) {
             s->active_since = at;
@@ -598,6 +632,7 @@ static void sensor_answer(SnsCore *c, unsigned kind, uint32_t msg, int ok, int t
         }
         if (!s->active) {
             s->active_since = 0;
+            s->active_batch_us = 0;
             s->hw_rate = 0;
             if (kind == PaganiSensorRotv && c->rotv_bounce_phase == 1) {
                 c->rotv_bounce_phase = 2;
@@ -669,8 +704,11 @@ static void sensor_step(SnsCore *c, unsigned kind, uint64_t t)
             end(c);
         }
     }
-    desired(c, kind, &s->want, &s->want_rate);
-    if (s->want == s->active && (s->want != SNS_STREAMING || s->want_rate == s->active_rate)) return;
+    desired_ex(c, kind, &s->want, &s->want_rate, &s->want_batch_us);
+    if (s->want == s->active &&
+        (s->want != SNS_STREAMING || (s->want_rate == s->active_rate && s->want_batch_us == s->active_batch_us))) {
+        return;
+    }
     int rc;
     if (s->want == SNS_OFF) {
         rc = request(c, 1 + kind, &s->suid, SSC_MSG_DISABLE_REQ, 0, 0, 0);
@@ -679,11 +717,13 @@ static void sensor_step(SnsCore *c, unsigned kind, uint64_t t)
     } else {
         uint8_t config[16];
         const uint32_t n = ssc_build_sensor_config(config, sizeof config, s->want_rate);
-        rc = request(c, 1 + kind, &s->suid, SSC_MSG_SENSOR_CONFIG, config, n, 0);
+        const int64_t batch_arg = s->want_batch_us ? (int64_t)s->want_batch_us : -1;
+        rc = request_ex(c, 1 + kind, &s->suid, SSC_MSG_SENSOR_CONFIG, config, n, 0, batch_arg);
     }
     if (rc) {s->retry_at = t + kSendRetryMs; return;}
     s->requested = s->want;
     s->requested_rate = s->want == SNS_STREAMING ? s->want_rate : 0;
+    s->requested_batch_us = s->want == SNS_STREAMING ? s->want_batch_us : 0;
 }
 
 static void attr_line(SnsCore *c, unsigned kind)
@@ -1153,6 +1193,55 @@ void sns_core_compass_demand(SnsCore *c, uint32_t interval_us)
         sns_compass_reset_session(&c->compass);
     }
     step(c);
+}
+
+void sns_core_camera_gyro_demand(SnsCore *c, uint32_t interval_us, uint32_t batch_us, int enable)
+{
+    if (!c) return;
+    uint32_t eff_interval = 0u;
+    uint32_t eff_batch = 0u;
+    if (enable) {
+        eff_interval = interval_us ? interval_us : kCameraGyroDefaultIntervalUs;
+        if (eff_interval < kCameraGyroMinIntervalUs) eff_interval = kCameraGyroMinIntervalUs;
+        if (eff_interval > kCameraGyroMaxIntervalUs) eff_interval = kCameraGyroMaxIntervalUs;
+        eff_batch = batch_us > kCameraGyroMaxBatchUs ? kCameraGyroMaxBatchUs : batch_us;
+    }
+    if (c->camera_gyro_interval_us == eff_interval && c->camera_gyro_batch_us == eff_batch) return;
+    c->camera_gyro_interval_us = eff_interval;
+    c->camera_gyro_batch_us = eff_batch;
+    step(c);
+}
+
+uint32_t sns_core_gyro_hid_interval_us(const SnsCore *c)
+{
+    if (!c) return 0u;
+    uint32_t interval = c->sensor[PaganiSensorGyro].demand_us;
+    if (interval && interval < kMotionMinIntervalUs) interval = kMotionMinIntervalUs;
+    if (c->cfg.motion_hz) {
+        const uint32_t m_us = 1000000u / c->cfg.motion_hz ? 1000000u / c->cfg.motion_hz : 1u;
+        if (!interval || interval > m_us) interval = m_us;
+    }
+    return interval;
+}
+
+int sns_core_gyro_should_dispatch_hid(const SnsCore *c, uint64_t qtimer_ticks, uint64_t *last_hid_ts)
+{
+    if (!c || !c->camera_gyro_interval_us) return 1;
+    const uint32_t hid_us = sns_core_gyro_hid_interval_us(c);
+    if (!hid_us) return 0;
+    if (c->camera_gyro_interval_us >= hid_us) {
+        if (last_hid_ts) *last_hid_ts = qtimer_ticks;
+        return 1;
+    }
+    if (!last_hid_ts) return 1;
+    const uint64_t prev = *last_hid_ts;
+    /* 19.2 ticks/us with ~10% jitter tolerance (17.3 ticks/us) so 400 Hz -> 100 Hz forwards cleanly every 4th sample. */
+    const uint64_t min_ticks = ((uint64_t)hid_us * 173ull) / 10ull;
+    if (prev == 0ull || qtimer_ticks < prev || (qtimer_ticks - prev) >= min_ticks) {
+        *last_hid_ts = qtimer_ticks;
+        return 1;
+    }
+    return 0;
 }
 
 /* ---- time ---- */

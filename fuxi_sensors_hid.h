@@ -48,6 +48,49 @@ void qcom_qsh_proximity_set_state(int near);
 uint32_t qcom_qsh_als_lux(void);
 void qcom_qsh_als_set_direct_sink(void (*sink)(uint32_t mlux));
 
+/* Exported kernel-to-kernel direct 400 Hz QTimer Gyro ring for camera EIS (lock-free SPSC/SPMC). */
+#define QCOM_QSH_GYRO_RING_SIZE                  512U      /* 1.28 seconds @ 400 Hz (power of 2) */
+#define QCOM_QSH_GYRO_RING_MASK                  (QCOM_QSH_GYRO_RING_SIZE - 1U)
+#define QCOM_QSH_GYRO_CAMERA_DEFAULT_INTERVAL_US 2500U     /* 400 Hz EIS gyro cadence */
+#define QCOM_QSH_GYRO_CAMERA_MIN_INTERVAL_US     2000U     /* 500 Hz safety ceiling matching pick_rate() */
+#define QCOM_QSH_GYRO_CAMERA_MAX_INTERVAL_US     1000000U  /* 1 Hz floor */
+#define QCOM_QSH_GYRO_CAMERA_MAX_BATCH_US        1000000U
+
+typedef struct QcomQshGyroSample {
+    uint64_t qtimer_ticks;   /* Native 19.2 MHz QTimer tick from SnsSample.timestamp (exact CSID 780 clock domain) */
+    int32_t  wx_q16;         /* Device ENU angular velocity X in Q16.16 rad/s */
+    int32_t  wy_q16;         /* Device ENU angular velocity Y in Q16.16 rad/s */
+    int32_t  wz_q16;         /* Device ENU angular velocity Z in Q16.16 rad/s */
+    uint32_t status;         /* SnsSample.status (bias-calibrated accuracy 0..3) */
+} QcomQshGyroSample;
+
+typedef void (*QcomQshGyroDirectSinkFn)(void *ctx, const QcomQshGyroSample *sample);
+typedef int  (*fuxi_sensors_camera_gyro_demand_fn)(uint32_t interval_us, uint32_t batch_us, int enable);
+
+/* 1. Request dedicated camera gyro rate (e.g. 2500 us = 400 Hz, batch_us=0) bypassing kMotionMinIntervalUs=10000.
+ *    enable=0 cleanly releases camera demand, restoring normal HID interval or stopping the gyro stream.
+ *    Returns 0 on success, negative errno (-19 / -ENODEV) if sensor streaming is not active. */
+int qcom_qsh_gyro_camera_demand(uint32_t interval_us, uint32_t batch_us, int enable);
+
+/* 2. Register optional direct callback invoked inside op_sample() for PaganiSensorGyro BEFORE HID dispatch. */
+void qcom_qsh_gyro_set_camera_sink(QcomQshGyroDirectSinkFn fn, void *ctx);
+
+/* 3. Lock-free seqlock-protected range read: copies all samples in [t_start_ticks, t_end_ticks]
+ *    in chronological order (oldest -> newest). Returns count written (<= max_out). */
+uint32_t qcom_qsh_gyro_read_window(uint64_t t_start_ticks, uint64_t t_end_ticks,
+                                   QcomQshGyroSample *out, uint32_t max_out);
+
+/* 4. Lock-free snapshot of the most recent gyro sample (returns 1 if valid, 0 if empty). */
+int qcom_qsh_gyro_latest(QcomQshGyroSample *out);
+
+/* 5. Monotonic count of committed gyro samples pushed into the ring (0 if empty). */
+uint32_t qcom_qsh_gyro_sequence(void);
+
+/* Internal glue between fuxi_sensors.c and FuxiSensorsHidLog.c. */
+void fuxi_sensors_gyro_set_demand_handler(fuxi_sensors_camera_gyro_demand_fn handler);
+void fuxi_sensors_gyro_push(uint64_t qtimer_ticks, int32_t wx_q16, int32_t wy_q16, int32_t wz_q16, int32_t status);
+void fuxi_sensors_gyro_ring_reset(void);
+
 /* FastRPC reverse file service. */
 int fuxi_sensors_rpc_start(uint32_t log_level);
 void fuxi_sensors_rpc_log_smmu(const char *tag);

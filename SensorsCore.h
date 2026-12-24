@@ -96,6 +96,7 @@ typedef struct {
     uint32_t demand_us;                      /* iOS's report interval (0: none) */
     int want, active, requested;             /* SNS_OFF / _ON_CHANGE / _STREAMING */
     uint32_t want_rate, active_rate, requested_rate;   /* float bits, Hz */
+    uint32_t want_batch_us, active_batch_us, requested_batch_us; /* 0: unbatched (lowest latency) */
     uint32_t hw_rate;                        /* actual Hz from SSC_MSG_PHYSICAL_CONFIG_EVENT (float bits) */
     unsigned tries;
     uint64_t retry_at;
@@ -133,6 +134,8 @@ typedef struct {
     SnoState orient;
     SnsCompass compass;
     uint32_t compass_demand_us;
+    uint32_t camera_gyro_interval_us;        /* dedicated camera EIS gyro demand (0: off; bypasses 100 Hz HID cap) */
+    uint32_t camera_gyro_batch_us;           /* optional camera gyro batch period in us (0: unbatched) */
     uint32_t compass_events;
     int compass_first_logged;
     int32_t last_rotv_acc_logged;
@@ -155,6 +158,12 @@ void sns_core_receive(SnsCore *c, unsigned conn, uint32_t node, uint32_t port, c
 void sns_core_demand(SnsCore *c, unsigned kind, uint32_t interval_us);
 /* iOS's request for the {0xff0c, 8} device-motion compass service (microseconds; 0 none). */
 void sns_core_compass_demand(SnsCore *c, uint32_t interval_us);
+/* Dedicated camera EIS gyro rate demand (bypasses kMotionMinIntervalUs=10000 HID cap; enable=0 releases cleanly). */
+void sns_core_camera_gyro_demand(SnsCore *c, uint32_t interval_us, uint32_t batch_us, int enable);
+/* Effective HID-only gyro interval in us (excluding camera override); 0 when no HID/motion_hz client wants gyro HID. */
+uint32_t sns_core_gyro_hid_interval_us(const SnsCore *c);
+/* Returns 1 if a gyro sample at qtimer_ticks should be forwarded to iOS HID given camera vs HID rate arbitration. */
+int sns_core_gyro_should_dispatch_hid(const SnsCore *c, uint64_t qtimer_ticks, uint64_t *last_hid_ts);
 /* Timers and pending work. */
 void sns_core_tick(SnsCore *c);
 /* How long the thread may sleep before the next tick is due (1 .. 60000 ms). */
