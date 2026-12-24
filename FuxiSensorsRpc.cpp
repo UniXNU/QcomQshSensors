@@ -5,8 +5,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
-#include <IOKit/IOLocks.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <mach/vm_param.h>
 #include <sys/types.h>
@@ -53,7 +53,6 @@ static_assert((kSmmuPhys & (0x4000ULL - 1ULL)) == 0 && (kSmmuSize & (0x4000ULL -
 
 SsrCore *gCore;
 IOMemoryMap *gArena;
-IOLock *gLock;
 volatile uint32_t gPending;
 
 uint64_t nowMs(void *) {
@@ -61,27 +60,29 @@ uint64_t nowMs(void *) {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000ull;
 }
+// Lock-free wakeup: receive() runs synchronously on the high-priority ADSP GLINK pump
+// thread (shared with audio) and must never acquire a blocking IOLock.
 void wake() {
-    IOLockLock(gLock);
-    gPending = 1;
-    IOLockWakeup(gLock, (event_t)&gPending, false);
-    IOLockUnlock(gLock);
+    __atomic_store_n(&gPending, 1u, __ATOMIC_SEQ_CST);
+    thread_wakeup((event_t)&gPending);
 }
 void receive(void *, const uint8_t *data, uint32_t length) {
-    if (length < 12 || data[0] != SSR_PD_SENSORS) return;
+    if (!gCore || length < 12 || data[0] != SSR_PD_SENSORS) return;
     ssr_core_receive(gCore, data, length);
     wake();
 }
 int send(void *, const uint8_t *m, uint32_t n) { return qcom_qsh_fastrpc_send(qcom_qsh_fastrpc_channel(), m, n) ? -1 : 0; }
 void waitFor(void *, uint32_t ms) {
-    IOLockLock(gLock);
-    if (!gPending) {
-        uint64_t deadline;
-        clock_interval_to_deadline(ms ? ms : 1, kMillisecondScale, &deadline);
-        IOLockSleepDeadline(gLock, (event_t)&gPending, deadline, THREAD_UNINT);
+    if (__atomic_exchange_n(&gPending, 0u, __ATOMIC_SEQ_CST)) return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(ms ? ms : 1u, kMillisecondScale, &deadline);
+    assert_wait_deadline((event_t)&gPending, THREAD_UNINT, deadline);
+    if (__atomic_exchange_n(&gPending, 0u, __ATOMIC_SEQ_CST)) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
     }
-    gPending = 0;
-    IOLockUnlock(gLock);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+    (void)__atomic_exchange_n(&gPending, 0u, __ATOMIC_ACQ_REL);
 }
 void trace(void *, const char *line) { if (line) { IOLog("%s\n", line); } }
 void publish(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
@@ -196,10 +197,9 @@ extern "C" int fuxi_sensors_rpc_start(uint32_t log_level) {
     IODeviceMemory *d = IODeviceMemory::withRange(kArenaPa, SSR_ARENA_BYTES);
     gArena = d ? d->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
     OSSafeReleaseNULL(d);
-    gLock = IOLockAlloc();
     gCore = static_cast<SsrCore *>(IOMallocZero(sizeof(SsrCore)));
     uint8_t *bounce = static_cast<uint8_t *>(IOMallocZero(SSR_BOUNCE));
-    if (!gArena || !gLock || !gCore || !bounce) { IOLog("[sensors] setup failed\n"); return -12; }
+    if (!gArena || !gCore || !bounce) { IOLog("[sensors] setup failed\n"); return -12; }
     volatile uint8_t *a = reinterpret_cast<volatile uint8_t *>(gArena->getVirtualAddress());
     for (uint32_t i = 0; i < SSR_ARENA_BYTES; ++i) a[i] = 0;
     __asm__ volatile("dsb sy" ::: "memory");

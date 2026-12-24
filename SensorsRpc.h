@@ -100,7 +100,11 @@ typedef struct {
     uint32_t log;                      /* 0 failures, 1 rationed, 2 more */
 } SsrConfig;
 
-enum {SSR_FILES = 32, SSR_DIRS = 8};
+enum {SSR_FILES = 32, SSR_DIRS = 8, SSR_RX_SLOTS = 16};
+typedef struct {
+    uint64_t ctx;
+    int32_t value;
+} SsrRxSlot;
 typedef struct {
     int used;
     uint8_t is_ram;
@@ -132,6 +136,8 @@ typedef struct {
     volatile uint32_t link_up, link_changes, responses;
     volatile uint64_t response_ctx;
     volatile int32_t response_value;
+    volatile uint32_t rx_head, rx_tail, rx_dropped;
+    SsrRxSlot rx_ring[SSR_RX_SLOTS];
     /* the thread's */
     int phase;
     uint32_t seen_changes, seen_responses;
