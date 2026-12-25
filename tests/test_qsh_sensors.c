@@ -25,10 +25,12 @@
 #include "../SensorsRpc.h"
 #include "../QshPosition.h"
 #include "../FuxiRaiseToWakeCore.h"
+#include "../QcomQshAlsHidCore.h"
 #include "../fuxi_sensors_hid.h"
 
 #ifdef QCOM_QSH_TEST_HOOKS
 extern void fuxi_sensors_gyro_test_set_slot_seq(uint32_t slot_idx, uint64_t seq);
+extern void fuxi_sensors_als_reset(void);
 #endif
 
 /* Host mock for kernel mach_absolute_time() + absolutetime_to_nanoseconds() at 24 MHz (SM8550 fuxi). */
@@ -1233,11 +1235,152 @@ static void test_sensors_core_camera_gyro_arbitration(void) {
     free(core);
 }
 
+static unsigned g_als_sample_calls = 0u;
+static QcomQshAlsSample g_als_last_sample;
+static void mock_als_sample_sink(const QcomQshAlsSample *sample) {
+    if (!sample) return;
+    g_als_sample_calls++;
+    g_als_last_sample = *sample;
+}
+
+static void test_als_corebrightness_channels_hbm_and_wake_replay(void) {
+    /* 1. CoreBrightness CBALSNode / CBALSService property constants (all directly spec-sourced). */
+    CHECK(QCOM_QSH_ALS_USAGE_PAGE_APPLE_VENDOR == 0xff00u && QCOM_QSH_ALS_USAGE_ALS == 0x0004u,
+          "ALS HID usage page/usage match AppleVendor 0xff00/0x0004");
+    CHECK(QCOM_QSH_ALS_EVENT_TYPE_ALS == 12u, "ALS IOHIDEventType is 12");
+    CHECK(QCOM_QSH_ALS_SENSOR_TYPE == 8u && ((0xb00u >> QCOM_QSH_ALS_SENSOR_TYPE) & 1u) == 1u,
+          "ALSSensorType=8 enables CBALSNode::useCopyEventOnDisplayWake (bitmask 0xb00: 8/9/11)");
+    CHECK(QCOM_QSH_ALS_PLACEMENT_FRONT == 1u && QCOM_QSH_ALS_ORIENTATION_NORTH == 1u &&
+          QCOM_QSH_ALS_LOCATION_FRONT == 0x0101u,
+          "ALS placement/orientation/location identify built-in front sensor");
+    CHECK(QCOM_QSH_ALS_FAST_INTEGRATION_US == 100000u &&
+          QCOM_QSH_ALS_SUPER_FAST_INTEGRATION_US == 99000u &&
+          QCOM_QSH_ALS_SLOW_INTEGRATION_US == 250000u,
+          "ALS integration times match CBALSNode::initALSProperties defaults");
+    CHECK(QCOM_QSH_ALS_MAX_VALUE == 0x7fffffffu,
+          "ALS passes through full QSH dynamic range up to INT32_MAX without artificial 100k clamp");
+
+    /* 2. Channel mapping (ch0..ch3) from QSH sns_ambient_light (lux, raw_adc), including HBM sunlight. */
+    QcomQshAlsChannels ch;
+    qcom_qsh_als_derive_channels(0u, 0u, &ch);
+    CHECK(ch.ch0 == 0u && ch.ch1 == 0u && ch.ch2 == 0u && ch.ch3 == 0u,
+          "darkness (0 lux, 0 raw_adc) yields zero channels");
+
+    qcom_qsh_als_derive_channels(350u, 8400u, &ch);
+    CHECK(ch.ch0 == 8400u && ch.ch1 == 0u && ch.ch2 == 0u && ch.ch3 == 0u,
+          "real TCS3720/TCS3408 raw_adc populates ch0 directly");
+
+    qcom_qsh_als_derive_channels(150u, 0u, &ch);
+    CHECK(ch.ch0 == 150u && ch.ch1 == 0u && ch.ch2 == 0u && ch.ch3 == 0u,
+          "missing raw_adc falls back to calibrated lux for clear channel ch0");
+
+    /* Bright sunlight HBM (>100,000 lux & >16-bit raw_adc) must NOT clamp low or overflow. */
+    const uint32_t hbm_mlux = qcom_qsh_als_lux_to_mlux(130000u);
+    CHECK(hbm_mlux == 130000000u && qcom_qsh_als_mlux_to_lux(hbm_mlux) == 130000u,
+          "direct sunlight 130,000 lux round-trips without 100k clamping or overflow");
+    qcom_qsh_als_derive_channels(130000u, 3120000u, &ch);
+    CHECK(ch.ch0 == 3120000u && ch.ch1 == 0u && ch.ch2 == 0u && ch.ch3 == 0u,
+          "HBM high raw_adc (3,120,000) preserves full 32-bit range without 16-bit truncation");
+
+    CHECK(qcom_qsh_als_clamp_value(0xffffffffu) == QCOM_QSH_ALS_MAX_VALUE &&
+          qcom_qsh_als_lux_to_mlux(5000000u) == (UINT32_MAX / 1000u) * 1000u,
+          "extreme values saturate cleanly without signed/unsigned 32-bit overflow");
+    qcom_qsh_als_derive_channels(0xffffffffu, 0xffffffffu, &ch);
+    CHECK(ch.ch0 == QCOM_QSH_ALS_MAX_VALUE,
+          "raw_adc saturates cleanly at 0x7fffffff (no signed 32-bit wrap)");
+
+    /* 3. copyMatchingEvent matching predicate. */
+    CHECK(qcom_qsh_als_matching_accepts(0, 0u) == 1, "copyMatchingEvent accepts NULL / untyped dict");
+    CHECK(qcom_qsh_als_matching_accepts(1, QCOM_QSH_ALS_EVENT_TYPE_ALS) == 1,
+          "copyMatchingEvent accepts EventType=12 (ALS)");
+    CHECK(qcom_qsh_als_matching_accepts(1, 0u) == 0 &&
+          qcom_qsh_als_matching_accepts(1, 13u) == 0 &&
+          qcom_qsh_als_matching_accepts(1, 14u) == 0,
+          "copyMatchingEvent rejects non-ALS EventTypes");
+
+    /* 4. ReportInterval clamping and filter acceptance (including HBM jumps & wake replay). */
+    CHECK(qcom_qsh_als_clamp_report_interval_us(0u) == QCOM_QSH_ALS_DEFAULT_INTERVAL_US,
+          "ReportInterval=0 maps to default 250000 us");
+    CHECK(qcom_qsh_als_clamp_report_interval_us(10000u) == QCOM_QSH_ALS_MIN_INTERVAL_US,
+          "ReportInterval clamps below 50000 us");
+    CHECK(qcom_qsh_als_clamp_report_interval_us(200000u) == 200000u,
+          "CBHIDEventManager display-ON ReportInterval=200000 us preserved");
+    CHECK(qcom_qsh_als_clamp_report_interval_us(9000000u) == QCOM_QSH_ALS_MAX_INTERVAL_US,
+          "ReportInterval clamps above 5000000 us");
+
+    QcomQshAlsHidFilter f;
+    qcom_qsh_als_hid_filter_init(&f, 200000u);
+    CHECK(qcom_qsh_als_hid_filter_accept(&f, 200u, 1000u, 0) == 1, "first ALS sample accepted");
+    CHECK(qcom_qsh_als_hid_filter_accept(&f, 200u, 1050u, 0) == 0, "unchanged lux within interval suppressed");
+    CHECK(qcom_qsh_als_hid_filter_accept(&f, 200u, 1050u, 1) == 1,
+          "force_replay=1 dispatches immediately on display wake even when lux is unchanged");
+    CHECK(qcom_qsh_als_hid_filter_accept(&f, 130000u, 1060u, 0) == 1 && f.last_lux == 130000u,
+          "sudden HBM lux jump dispatches immediately with exact 130,000 lux");
+    CHECK(qcom_qsh_als_hid_filter_accept(&f, 130000u, 1260u, 0) == 1,
+          "unchanged lux accepted once report interval (200 ms) elapses");
+
+    /* 5. FuxiSensorsHidLog rich sample sink + wake replay lifecycle. */
+#ifdef QCOM_QSH_TEST_HOOKS
+    fuxi_sensors_als_reset();
+#endif
+    g_als_sample_calls = 0u;
+    memset(&g_als_last_sample, 0, sizeof g_als_last_sample);
+    qcom_qsh_als_set_sample_sink(mock_als_sample_sink);
+
+    /* Wake replay before any hardware sample must NOT inject a fake 0-lux event. */
+    qcom_qsh_als_wake_replay();
+    CHECK(g_als_sample_calls == 0u, "wake replay is a no-op before first hardware ALS sample");
+
+    uint32_t disp_before = 0u, unbound_before = 0u, restamp = 0u;
+    fuxi_sensors_hid_counts(&disp_before, &unbound_before, &restamp);
+    fuxi_sensors_hid_dispatch_sample(FUXI_SENSOR_LIGHT, 9000u, 130000, 3120000, 0);
+    uint32_t disp_after = 0u, unbound_after = 0u;
+    fuxi_sensors_hid_counts(&disp_after, &unbound_after, &restamp);
+    CHECK(qcom_qsh_als_lux() == 130000u && unbound_after == unbound_before,
+          "high-lux ALS sample updates qcom_qsh_als_lux and is counted as bound via sample sink");
+    CHECK(g_als_sample_calls == 1u && g_als_last_sample.lux == 130000u &&
+          g_als_last_sample.raw_adc == 3120000u && g_als_last_sample.flags == 0u,
+          "rich ALS sample sink receives exact HBM lux and TCS3720/TCS3408 raw_adc");
+
+    /* Display wake replays cached HBM sample with FORCE_REPLAY flag. */
+    qcom_qsh_als_wake_replay();
+    CHECK(g_als_sample_calls == 2u && g_als_last_sample.lux == 130000u &&
+          g_als_last_sample.raw_adc == 3120000u &&
+          (g_als_last_sample.flags & QCOM_QSH_ALS_FLAG_FORCE_REPLAY) != 0u,
+          "qcom_qsh_als_wake_replay re-emits cached sample with FORCE_REPLAY");
+
+    /* Real 0-lux (dark room) sample IS cached and replayed on wake. */
+    fuxi_sensors_hid_dispatch_sample(FUXI_SENSOR_LIGHT, 10000u, 0, 0, 0);
+    qcom_qsh_als_wake_replay();
+    CHECK(g_als_sample_calls == 4u && g_als_last_sample.lux == 0u &&
+          g_als_last_sample.raw_adc == 0u &&
+          (g_als_last_sample.flags & QCOM_QSH_ALS_FLAG_FORCE_REPLAY) != 0u,
+          "dark-room 0-lux sample is preserved and replayed on display wake");
+
+    /* 6. End-to-end SensorsCore sns_ambient_light protobuf decode (high-lux HBM + raw_adc). */
+    uint8_t ev_buf[64];
+    SpbOut ev_out = { ev_buf, sizeof ev_buf, 0, 0 };
+    spb_put_fixed32(&ev_out, 1u, f32_bits(135000.0f));
+    spb_put_fixed32(&ev_out, 1u, f32_bits(3240000.0f));
+    spb_put_varint(&ev_out, 2u, 3u); /* SNS_STD_SENSOR_SAMPLE_STATUS_ACCURACY_HIGH */
+    SscSensorEvent parsed_ev;
+    CHECK(!ev_out.overflow && ssc_parse_sensor_event(ev_buf, ev_out.len, &parsed_ev) == 0 &&
+          parsed_ev.count == 2u && parsed_ev.status == 3,
+          "sns_ambient_light 2-field (lux, raw_adc) protobuf event parses cleanly");
+    const uint32_t decoded_lux = sfx_lux(parsed_ev.data[0], 1000u);
+    const int32_t decoded_adc = (int32_t)sfx_scale(parsed_ev.data[1], 1, 1, 0, -0x7fffffffll, 0x7fffffffll);
+    CHECK(decoded_lux == 135000u && decoded_adc == 3240000,
+          "SensorsFixed integer conversion preserves 135,000 lux HBM and 3,240,000 raw_adc");
+
+    qcom_qsh_als_set_sample_sink(NULL);
+}
+
 int main(void) {
     test_protobuf_and_qsh_position();
     test_ssc_qmi_and_events();
     test_fixed_and_orientation();
     test_sensor_pack();
+    test_als_corebrightness_channels_hbm_and_wake_replay();
     test_hid_proximity_als_and_dispatch();
     test_sensors_rpc_defaults_and_reconnect();
     test_raise_to_wake_and_pocket_rejection();

@@ -48,6 +48,19 @@ void qcom_qsh_proximity_set_state(int near);
 uint32_t qcom_qsh_als_lux(void);
 void qcom_qsh_als_set_direct_sink(void (*sink)(uint32_t mlux));
 
+/* Rich ALS sample sink (preserves QSH sns_ambient_light raw_adc + display-wake replay). */
+#define QCOM_QSH_ALS_FLAG_FORCE_REPLAY (1u << 0)
+
+typedef struct QcomQshAlsSample {
+    uint32_t lux;        /* calibrated ambient illuminance in lux from sns_ambient_light data[0] */
+    uint32_t raw_adc;    /* TCS3720/TCS3408 clear/broadband raw ADC from sns_ambient_light data[1] */
+    uint32_t flags;      /* QCOM_QSH_ALS_FLAG_* */
+} QcomQshAlsSample;
+
+typedef void (*QcomQshAlsSampleSinkFn)(const QcomQshAlsSample *sample);
+void qcom_qsh_als_set_sample_sink(QcomQshAlsSampleSinkFn sink);
+void qcom_qsh_als_wake_replay(void);
+
 /* Exported kernel-to-kernel direct 400 Hz QTimer Gyro ring for camera EIS (lock-free SPSC/SPMC). */
 #define QCOM_QSH_GYRO_RING_SIZE                  512U      /* 1.28 seconds @ 400 Hz (power of 2) */
 #define QCOM_QSH_GYRO_RING_MASK                  (QCOM_QSH_GYRO_RING_SIZE - 1U)
