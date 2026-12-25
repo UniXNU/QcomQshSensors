@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "fuxi_sensors_hid.h"
 #include "SensorsHid.h"
+#include "QcomQshAlsHidCore.h"
 
 extern int printf(const char *, ...);
 extern uint64_t mach_absolute_time(void);
@@ -67,8 +68,12 @@ const uint8_t *fuxi_sensor_descriptor(int kind, size_t *length)
 static fuxi_sensor_sink gSink[FUXI_SENSOR_HID_KINDS];
 static void *gSinkContext[FUXI_SENSOR_HID_KINDS];
 static void (*gAlsDirectSink)(uint32_t mlux);
+static QcomQshAlsSampleSinkFn gAlsSampleSink;
 static volatile int gProxState;
 static volatile uint32_t gAlsLux;
+static uint32_t gAlsLastLux;
+static uint32_t gAlsLastRawAdc;
+static uint32_t gAlsCacheSeq;   /* Seqlock: 0 = no sample yet, odd = writing, even >= 2 = valid */
 static int gOrient = -1, gOrientForced;
 
 int qcom_qsh_proximity_state(void)
@@ -90,6 +95,71 @@ void qcom_qsh_als_set_direct_sink(void (*sink)(uint32_t mlux))
 {
     __atomic_store_n(&gAlsDirectSink, sink, __ATOMIC_RELEASE);
 }
+
+void qcom_qsh_als_set_sample_sink(QcomQshAlsSampleSinkFn sink)
+{
+    __atomic_store_n(&gAlsSampleSink, sink, __ATOMIC_RELEASE);
+}
+
+static void als_cache_store(uint32_t lux, uint32_t raw_adc)
+{
+    const uint32_t s = __atomic_load_n(&gAlsCacheSeq, __ATOMIC_RELAXED) & ~1u;
+    const uint32_t odd = s + 1u;
+    const uint32_t even = (odd + 1u == 0u) ? 2u : (odd + 1u);
+    __atomic_store_n(&gAlsCacheSeq, odd, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&gAlsLastLux, lux, __ATOMIC_RELAXED);
+    __atomic_store_n(&gAlsLastRawAdc, raw_adc, __ATOMIC_RELAXED);
+    __atomic_store_n(&gAlsCacheSeq, even, __ATOMIC_RELEASE);
+}
+
+static int als_cache_load(uint32_t *lux, uint32_t *raw_adc)
+{
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        const uint32_t s1 = __atomic_load_n(&gAlsCacheSeq, __ATOMIC_ACQUIRE);
+        if (s1 == 0u) return 0;
+        if ((s1 & 1u) != 0u) continue;
+        const uint32_t l = __atomic_load_n(&gAlsLastLux, __ATOMIC_RELAXED);
+        const uint32_t r = __atomic_load_n(&gAlsLastRawAdc, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&gAlsCacheSeq, __ATOMIC_RELAXED) == s1) {
+            *lux = l;
+            *raw_adc = r;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void qcom_qsh_als_wake_replay(void)
+{
+    uint32_t lux = 0u, raw_adc = 0u;
+    if (!als_cache_load(&lux, &raw_adc)) return;
+    QcomQshAlsSampleSinkFn sample_sink = __atomic_load_n(&gAlsSampleSink, __ATOMIC_ACQUIRE);
+    if (sample_sink) {
+        const QcomQshAlsSample sample = {
+            .lux = lux,
+            .raw_adc = raw_adc,
+            .flags = QCOM_QSH_ALS_FLAG_FORCE_REPLAY,
+        };
+        sample_sink(&sample);
+    } else {
+        void (*als_sink)(uint32_t) = __atomic_load_n(&gAlsDirectSink, __ATOMIC_ACQUIRE);
+        if (als_sink) als_sink(qcom_qsh_als_lux_to_mlux(lux));
+    }
+}
+
+#ifdef QCOM_QSH_TEST_HOOKS
+void fuxi_sensors_als_reset(void)
+{
+    __atomic_store_n(&gAlsCacheSeq, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAlsLux, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAlsLastLux, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAlsLastRawAdc, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAlsSampleSink, (QcomQshAlsSampleSinkFn)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAlsDirectSink, (void (*)(uint32_t))NULL, __ATOMIC_RELEASE);
+}
+#endif
 
 /* ---- Lock-free 512-entry 19.2 MHz QTimer Gyro ring for camera OIS+EIS ---- */
 typedef struct QcomQshGyroRingSlot {
@@ -349,13 +419,21 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
     if (kind == FUXI_SENSOR_PROXIMITY) {
         qcom_qsh_proximity_set_state(v0 != 0);
     } else if (kind == FUXI_SENSOR_LIGHT) {
-        const uint32_t lux = v0 > 0 ? (uint32_t)v0 : 0u;
+        const uint32_t lux = v0 > 0 ? qcom_qsh_als_clamp_value((uint32_t)v0) : 0u;
+        const uint32_t raw_adc = v1 > 0 ? qcom_qsh_als_clamp_value((uint32_t)v1) : 0u;
         __atomic_store_n(&gAlsLux, lux, __ATOMIC_RELEASE);
-        void (*als_sink)(uint32_t) = __atomic_load_n(&gAlsDirectSink, __ATOMIC_ACQUIRE);
-        if (als_sink) {
-            const uint32_t mlux = lux > 4000000u ? 4000000000u : lux * 1000u;
-            als_sink(mlux);
+        als_cache_store(lux, raw_adc);
+        QcomQshAlsSampleSinkFn sample_sink = __atomic_load_n(&gAlsSampleSink, __ATOMIC_ACQUIRE);
+        if (sample_sink) {
+            const QcomQshAlsSample sample = {
+                .lux = lux,
+                .raw_adc = raw_adc,
+                .flags = 0u,
+            };
+            sample_sink(&sample);
         }
+        void (*als_sink)(uint32_t) = __atomic_load_n(&gAlsDirectSink, __ATOMIC_ACQUIRE);
+        if (als_sink) als_sink(qcom_qsh_als_lux_to_mlux(lux));
     }
 
     fuxi_sensor_sink sink = __atomic_load_n(&gSink[kind], __ATOMIC_ACQUIRE);
@@ -367,7 +445,7 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
             r[1] = v0 ? 0xffu : 0x00u;
             n = 2;
         } else if (kind == FUXI_SENSOR_LIGHT) {
-            const uint32_t lux = v0 > 0 ? (uint32_t)v0 : 0u;
+            const uint32_t lux = v0 > 0 ? qcom_qsh_als_clamp_value((uint32_t)v0) : 0u;
             for (unsigned b = 0; b < 4; ++b) r[1 + b] = (uint8_t)(lux >> (8 * b));
             n = 5;
         } else {
@@ -377,7 +455,9 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
             n = 13;
         }
         sink(__atomic_load_n(&gSinkContext[kind], __ATOMIC_ACQUIRE), r, n);
-    } else if (kind != FUXI_SENSOR_LIGHT || !__atomic_load_n(&gAlsDirectSink, __ATOMIC_ACQUIRE)) {
+    } else if (kind != FUXI_SENSOR_LIGHT ||
+               (!__atomic_load_n(&gAlsSampleSink, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&gAlsDirectSink, __ATOMIC_ACQUIRE))) {
         gUnbound++;
     }
 

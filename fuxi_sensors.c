@@ -105,6 +105,7 @@ fs_now_ms(void *context)
 void
 fuxi_sensors_display_power(int on)
 {
+    if (on) qcom_qsh_als_wake_replay();
     if (!gRtwReady) return;
     fuxi_rtw_set_display(&gRtw, on, fs_now_ms(NULL));
 }

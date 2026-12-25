@@ -6,8 +6,8 @@
 //     AND NeedsHostState=false on BOTH the IOHIDDevice AND its child IOHIDInterface/IOHIDEventDriver
 //     so backboardd reliably blanks the OLED panel and disables touch during handset calls
 //     while keeping the screen on in speakerphone mode.
-//   - QcomQshAlsHidService (IOHIDEventService) for ALS (0xff00/0x04) matching ShengAlsHidService
-//     and QcomAlsHidCore.h for CoreBrightness auto-brightness.
+//   - QcomQshAlsHidService (IOHIDEventService) for ALS (0xff00/0x04) aligned with
+//     QSH sns_ambient_light (sns_tcs3720/sns_tcs3408) and iOS 27 CoreBrightness.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -30,7 +30,7 @@
 extern "C" {
 #include "fuxi_sensors_hid.h"
 #include "SensorsHid.h"
-#include "QcomAlsHidCore.h"
+#include "QcomQshAlsHidCore.h"
 }
 
 extern "C" IOReturn fuxi_spu_client_open(IOService *provider, task_t task, void *security, UInt32 type,
@@ -180,7 +180,7 @@ public:
 
 OSDefineMetaClassAndStructors(QcomQshSensorDevice, IOHIDDevice)
 
-/* Pure-kernel IOHIDEventService for ALS (0xff00/0x04) matching ShengAlsHidService. */
+/* Pure-kernel IOHIDEventService for ALS (0xff00/0x04) aligned with CoreBrightness & TCS3720/TCS3408. */
 class QcomQshAlsHidService;
 static QcomQshAlsHidService *volatile gQshAlsService = nullptr;
 
@@ -194,11 +194,21 @@ class QcomQshAlsHidService : public IOHIDEventService {
     OSString *manufacturerStr = nullptr;
     OSString *productStr = nullptr;
 
-    ShengAlsHidFilter filter{};
-    uint32_t pendingMlux = 0u;
+    QcomQshAlsHidFilter filter{};
+    uint32_t pendingLux = 0u;
+    uint32_t pendingRawAdc = 0u;
     uint32_t lastLux = 0u;
+    uint32_t lastRawAdc = 0u;
+    QcomQshAlsChannels lastCh{};
     bool pendingValid = false;
+    bool pendingForceReplay = false;
     bool hasSample = false;
+
+    uint32_t eventsDispatched = 0u;
+    uint32_t copyEventCount = 0u;
+    uint32_t copyMatchingEventCount = 0u;
+    uint32_t reportIntervalSetCount = 0u;
+    uint32_t wakeReplayCount = 0u;
 
     static uint64_t nowMs() {
         uint64_t ns = 0;
@@ -206,23 +216,26 @@ class QcomQshAlsHidService : public IOHIDEventService {
         return ns / NSEC_PER_MSEC;
     }
 
-    void publishContainerID() {
-        uint64_t seed = 0;
-        if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
-            if (id && id->getLength() >= sizeof(seed)) {
-                memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
-            }
-            chosen->release();
+    /* Only publish kUSBContainerID when the display itself exposes a matching IOMFBUUID
+     * (macOS NativeLegacyDisplay); omit orphaned container IDs on iOS where Built-In matches. */
+    void publishContainerIDIfPaired() {
+        OSDictionary *match = IOService::nameMatching("NativeLegacyDisplay");
+        if (!match) return;
+        IOService *disp = IOService::copyMatchingService(match);
+        match->release();
+        if (!disp) return;
+        OSObject *prop = disp->copyProperty("IOMFBUUID");
+        if (OSString *uuid = OSDynamicCast(OSString, prop)) {
+            setProperty("kUSBContainerID", uuid);
         }
-        char uuid[37];
-        sheng_als_format_container_uuid(seed, uuid);
-        setProperty("kUSBContainerID", uuid);
+        OSSafeReleaseNULL(prop);
+        disp->release();
     }
 
-    static void directSink(uint32_t mlux) {
+    static void sampleSink(const QcomQshAlsSample *sample) {
+        if (!sample) return;
         QcomQshAlsHidService *svc = __atomic_load_n(&gQshAlsService, __ATOMIC_ACQUIRE);
-        if (svc) svc->onLuxSample(mlux);
+        if (svc) svc->onAlsSample(*sample);
     }
 
     static void dispatchTimerFired(OSObject *owner, IOTimerEventSource *) {
@@ -232,32 +245,51 @@ class QcomQshAlsHidService : public IOHIDEventService {
 
     void flushPending() {
         if (!stateLock) return;
-        uint32_t mlux = 0u;
+        uint32_t lux = 0u;
+        uint32_t rawAdc = 0u;
         bool valid = false;
+        bool forceReplay = false;
         IOLockLock(stateLock);
         if (pendingValid) {
-            mlux = pendingMlux;
+            lux = pendingLux;
+            rawAdc = pendingRawAdc;
+            forceReplay = pendingForceReplay;
             pendingValid = false;
+            pendingForceReplay = false;
             valid = true;
         }
         IOLockUnlock(stateLock);
         if (!valid) return;
 
-        const uint32_t lux = sheng_als_mlux_to_lux(mlux);
+        lux = qcom_qsh_als_clamp_value(lux);
+        rawAdc = qcom_qsh_als_clamp_value(rawAdc);
+        QcomQshAlsChannels ch{};
+        qcom_qsh_als_derive_channels(lux, rawAdc, &ch);
         const uint64_t ms = nowMs();
         bool emit = false;
         IOLockLock(stateLock);
         lastLux = lux;
+        lastRawAdc = rawAdc;
+        lastCh = ch;
         hasSample = true;
-        emit = sheng_als_hid_filter_accept(&filter, lux, ms) != 0;
+        emit = qcom_qsh_als_hid_filter_accept(&filter, lux, ms, forceReplay ? 1 : 0) != 0;
         IOLockUnlock(stateLock);
         if (!emit) return;
 
         setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
-        IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+        setProperty("CurrentLuxValue", static_cast<unsigned long long>(lux), 32);
+        setProperty("RawAdc", static_cast<unsigned long long>(rawAdc), 32);
+        IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
+            mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
         if (event) {
             dispatchEvent(event, 0u);
             event->release();
+            const uint32_t dispatched = __atomic_add_fetch(&eventsDispatched, 1u, __ATOMIC_RELAXED);
+            setProperty("EventsDispatched", static_cast<unsigned long long>(dispatched), 32);
+            if (forceReplay) {
+                const uint32_t replays = __atomic_add_fetch(&wakeReplayCount, 1u, __ATOMIC_RELAXED);
+                setProperty("WakeReplayCount", static_cast<unsigned long long>(replays), 32);
+            }
         }
     }
 
@@ -279,21 +311,35 @@ public:
         productStr = OSString::withCString("als");
         if (!transportStr || !manufacturerStr || !productStr) return false;
 
-        sheng_als_hid_filter_init(&filter, SHENG_ALS_HID_DEFAULT_INTERVAL_US);
+        qcom_qsh_als_hid_filter_init(&filter, QCOM_QSH_ALS_DEFAULT_INTERVAL_US);
         setProperty("Built-In", true);
         setProperty("HIDServiceSupport", true);
-        setProperty("Orientation", 1ULL, 32);
-        setProperty("Placement", 1ULL, 32);
-        setProperty("ALSSensorType", 0ULL, 32);
-        publishContainerID();
+        setProperty("PrimaryUsagePage", static_cast<unsigned long long>(QCOM_QSH_ALS_USAGE_PAGE_APPLE_VENDOR), 32);
+        setProperty("PrimaryUsage", static_cast<unsigned long long>(QCOM_QSH_ALS_USAGE_ALS), 32);
+        setProperty("Orientation", static_cast<unsigned long long>(QCOM_QSH_ALS_ORIENTATION_NORTH), 32);
+        setProperty("Placement", static_cast<unsigned long long>(QCOM_QSH_ALS_PLACEMENT_FRONT), 32);
+        setProperty("SensorLocation", static_cast<unsigned long long>(QCOM_QSH_ALS_LOCATION_FRONT), 32);
+        setProperty("ALSSensorType", static_cast<unsigned long long>(QCOM_QSH_ALS_SENSOR_TYPE), 32);
+        setProperty("ALSFastIntegrationTime", static_cast<unsigned long long>(QCOM_QSH_ALS_FAST_INTEGRATION_US), 32);
+        setProperty("ALSSuperFastIntegrationTime", static_cast<unsigned long long>(QCOM_QSH_ALS_SUPER_FAST_INTEGRATION_US), 32);
+        setProperty("ALSSlowIntegrationTime", static_cast<unsigned long long>(QCOM_QSH_ALS_SLOW_INTEGRATION_US), 32);
+        setProperty("ReportInterval", static_cast<unsigned long long>(filter.report_interval_us), 32);
+        setProperty("SensorPropertySupported", static_cast<unsigned long long>(QCOM_QSH_ALS_SENSOR_PROP_REPORT_INT), 32);
+        setProperty("EventsDispatched", 0ULL, 32);
+        setProperty("CopyEventCount", 0ULL, 32);
+        setProperty("CopyMatchingEventCount", 0ULL, 32);
+        setProperty("ReportIntervalSetCount", 0ULL, 32);
+        setProperty("WakeReplayCount", 0ULL, 32);
+        publishContainerIDIfPaired();
 
         __atomic_store_n(&gQshAlsService, this, __ATOMIC_RELEASE);
-        qcom_qsh_als_set_direct_sink(directSink);
+        qcom_qsh_als_set_sample_sink(sampleSink);
+        qcom_qsh_als_wake_replay();
         return true;
     }
 
     void handleStop(IOService *provider) override {
-        qcom_qsh_als_set_direct_sink(nullptr);
+        qcom_qsh_als_set_sample_sink(nullptr);
         QcomQshAlsHidService *expected = this;
         (void)__atomic_compare_exchange_n(&gQshAlsService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         if (dispatchTimer) {
@@ -320,11 +366,11 @@ public:
     UInt32 getLocationID() override { return 5u; }
     UInt32 getVendorID() override { return 0u; }
     UInt32 getProductID() override { return 0u; }
-    UInt32 getPrimaryUsagePage() override { return SHENG_ALS_HID_USAGE_PAGE_APPLE_VENDOR; }
-    UInt32 getPrimaryUsage() override { return SHENG_ALS_HID_USAGE_ALS; }
+    UInt32 getPrimaryUsagePage() override { return QCOM_QSH_ALS_USAGE_PAGE_APPLE_VENDOR; }
+    UInt32 getPrimaryUsage() override { return QCOM_QSH_ALS_USAGE_ALS; }
 
     UInt32 getReportInterval() override {
-        if (!stateLock) return SHENG_ALS_HID_DEFAULT_INTERVAL_US;
+        if (!stateLock) return QCOM_QSH_ALS_DEFAULT_INTERVAL_US;
         IOLockLock(stateLock);
         const UInt32 interval = filter.report_interval_us;
         IOLockUnlock(stateLock);
@@ -334,11 +380,13 @@ public:
     IOReturn setSystemProperties(OSDictionary *properties) override {
         if (properties && stateLock) {
             if (OSNumber *ri = OSDynamicCast(OSNumber, properties->getObject("ReportInterval"))) {
-                const uint32_t clamped = sheng_als_clamp_report_interval_us(ri->unsigned32BitValue());
+                const uint32_t clamped = qcom_qsh_als_clamp_report_interval_us(ri->unsigned32BitValue());
                 IOLockLock(stateLock);
-                sheng_als_hid_filter_set_interval(&filter, clamped);
+                qcom_qsh_als_hid_filter_set_interval(&filter, clamped);
                 IOLockUnlock(stateLock);
                 setProperty("ReportInterval", static_cast<unsigned long long>(clamped), 32);
+                const uint32_t sets = __atomic_add_fetch(&reportIntervalSetCount, 1u, __ATOMIC_RELAXED);
+                setProperty("ReportIntervalSetCount", static_cast<unsigned long long>(sets), 32);
             }
         }
         return IOHIDEventService::setSystemProperties(properties);
@@ -349,16 +397,39 @@ public:
         IOLockLock(stateLock);
         const bool ok = hasSample;
         const uint32_t lux = lastLux;
+        const QcomQshAlsChannels ch = lastCh;
         IOLockUnlock(stateLock);
         if (!ok) return nullptr;
-        return IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+        const uint32_t copies = __atomic_add_fetch(&copyEventCount, 1u, __ATOMIC_RELAXED);
+        setProperty("CopyEventCount", static_cast<unsigned long long>(copies), 32);
+        return IOHIDEvent::ambientLightSensorEvent(
+            mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
     }
 
-    void onLuxSample(uint32_t mlux) {
+    IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {
+        int hasType = 0;
+        uint32_t evType = 0u;
+        if (matching) {
+            if (OSNumber *typeNum = OSDynamicCast(OSNumber, matching->getObject("EventType"))) {
+                hasType = 1;
+                evType = typeNum->unsigned32BitValue();
+            }
+        }
+        if (!qcom_qsh_als_matching_accepts(hasType, evType)) return nullptr;
+        const uint32_t matches = __atomic_add_fetch(&copyMatchingEventCount, 1u, __ATOMIC_RELAXED);
+        setProperty("CopyMatchingEventCount", static_cast<unsigned long long>(matches), 32);
+        return copyEvent(kIOHIDEventTypeAmbientLightSensor, nullptr, 0u);
+    }
+
+    void onAlsSample(const QcomQshAlsSample &sample) {
         if (!stateLock || !dispatchTimer) return;
         IOLockLock(stateLock);
-        pendingMlux = mlux;
+        pendingLux = sample.lux;
+        pendingRawAdc = sample.raw_adc;
         pendingValid = true;
+        if ((sample.flags & QCOM_QSH_ALS_FLAG_FORCE_REPLAY) != 0u) {
+            pendingForceReplay = true;
+        }
         IOLockUnlock(stateLock);
         dispatchTimer->setTimeoutUS(1);
     }
