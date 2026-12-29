@@ -491,7 +491,7 @@ static void test_sensors_rpc_defaults_and_reconnect(void) {
 
     const SsrOps ops = {
         &dsp, mock_rpc_now_ms, mock_rpc_send, mock_rpc_wait, mock_rpc_trace,
-        mock_rpc_publish, mock_rpc_prepare, mock_rpc_pack_size, mock_rpc_pack_read, mock_rpc_alloc
+        mock_rpc_publish, mock_rpc_prepare, mock_rpc_pack_size, mock_rpc_pack_read, mock_rpc_alloc, NULL, NULL
     };
     const SsrConfig cfg = { arena, 0xd0800000ULL, SSR_CALL_BYTES, bounce, 4242u, 4u, 1u };
     ssr_core_init(core, &ops, &cfg);

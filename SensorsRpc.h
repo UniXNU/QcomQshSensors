@@ -88,6 +88,9 @@ typedef struct {
     int (*pack_read)(void *context, uint64_t offset, void *to, uint32_t length);
     /* Memory for the pack's table, never freed. */
     void *(*alloc)(void *context, uint32_t bytes);
+    /* This phone's own copy of Android's persist partition, a pack with /mnt/vendor/persist/sensors only; may be null. */
+    int (*persist_size)(void *context, uint64_t *size);
+    int (*persist_read)(void *context, uint64_t offset, void *to, uint32_t length);
 } SsrOps;
 
 typedef struct {
@@ -146,6 +149,8 @@ typedef struct {
     uint32_t tries;
     int pack_done, prepared;
     SspPack pack;
+    SspPack persist;
+    uint8_t *persist_table;
     void *ram_fs;
     SsrFile file[SSR_FILES];
     SsrDir dir[SSR_DIRS];

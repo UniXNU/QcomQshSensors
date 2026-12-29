@@ -9,6 +9,7 @@
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
 #include <sys/types.h>
 #include <sys/fcntl.h>
 #include <sys/vnode.h>
@@ -44,6 +45,8 @@ constexpr uint16_t kStreams[] = {0x1004u, 0x1084u, 0x1064u};
 constexpr uint32_t kSnsClientSvc = 0x190;
 const char kPackAddon[] = "/private/var/ngpu/sensors/pack.bin";
 const char kPackPersist[] = "/private/var/db/fuxi-sensors/pack.bin";
+// This phone's own calibration: make-sensor-pack.py with only STAGE/persist. fuxisensorspersist=0 leaves it out.
+const char kPersistRegistry[] = "/private/var/db/fuxi-sensors/persist.bin";
 const char *gActivePack = kPackAddon;
 
 static_assert((kArenaPa & (0x4000ULL - 1ULL)) == 0, "FastRPC arena PA must be 16 KiB aligned");
@@ -116,15 +119,14 @@ int prepare(void *) {
     return (mask & 1u) ? 0 : -5;
 }
 
-int packSize(void *, uint64_t *size) {
+int openedSize(const char *const *paths, unsigned count, const char **opened, uint64_t *size) {
     vfs_context_t ctx = vfs_context_create(nullptr);
     if (!ctx) return SsrPackError;
-    static const char *const kPaths[] = { kPackAddon, kPackPersist };
     vnode_t vp = nullptr;
     int err = ENOENT;
-    for (unsigned i = 0; i < 2; ++i) {
-        err = vnode_open(kPaths[i], FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
-        if (!err) { gActivePack = kPaths[i]; break; }
+    for (unsigned i = 0; i < count; ++i) {
+        err = vnode_open(paths[i], FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+        if (!err) { *opened = paths[i]; break; }
         if (err != ENOENT) break;
     }
     int rc = err == ENOENT ? SsrPackNotYet : err ? SsrPackError : SsrPackOk;
@@ -139,12 +141,12 @@ int packSize(void *, uint64_t *size) {
     vfs_context_rele(ctx);
     return rc;
 }
-int packRead(void *, uint64_t offset, void *to, uint32_t length) {
+int readAt(const char *path, uint64_t offset, void *to, uint32_t length) {
     if (!length) return 0;
     vfs_context_t ctx = vfs_context_create(nullptr);
     if (!ctx) return -1;
     vnode_t vp = nullptr;
-    int err = vnode_open(gActivePack, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+    int err = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
     int resid = 0;
     if (!err) {
         err = vn_rdwr(UIO_READ, vp, (caddr_t)to, (int)length, (off_t)offset, UIO_SYSSPACE, IO_NOAUTH,
@@ -154,6 +156,19 @@ int packRead(void *, uint64_t offset, void *to, uint32_t length) {
     vfs_context_rele(ctx);
     return (!err && !resid) ? 0 : -1;
 }
+int packSize(void *, uint64_t *size) {
+    static const char *const kPaths[] = { kPackAddon, kPackPersist };
+    return openedSize(kPaths, 2, &gActivePack, size);
+}
+int packRead(void *, uint64_t offset, void *to, uint32_t length) { return readAt(gActivePack, offset, to, length); }
+int persistSize(void *, uint64_t *size) {
+    static const char *const kPaths[] = { kPersistRegistry };
+    uint32_t enabled = 1;
+    const char *opened = nullptr;
+    if (PE_parse_boot_argn("fuxisensorspersist", &enabled, sizeof enabled) && !enabled) return SsrPackAbsent;
+    return openedSize(kPaths, 1, &opened, size);
+}
+int persistRead(void *, uint64_t offset, void *to, uint32_t length) { return readAt(kPersistRegistry, offset, to, length); }
 void *alloc(void *, uint32_t bytes) { return bytes ? IOMallocZero(bytes) : nullptr; }
 
 void rpcThread(void *, wait_result_t) {
@@ -203,7 +218,7 @@ extern "C" int fuxi_sensors_rpc_start(uint32_t log_level) {
     volatile uint8_t *a = reinterpret_cast<volatile uint8_t *>(gArena->getVirtualAddress());
     for (uint32_t i = 0; i < SSR_ARENA_BYTES; ++i) a[i] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
-    static const SsrOps kOps = { nullptr, nowMs, send, waitFor, trace, publish, prepare, packSize, packRead, alloc };
+    static const SsrOps kOps = { nullptr, nowMs, send, waitFor, trace, publish, prepare, packSize, packRead, alloc, persistSize, persistRead };
     const SsrConfig cfg = {
         reinterpret_cast<uint8_t *>(gArena->getVirtualAddress()), kArenaPa, SSR_ARENA_BYTES, bounce, 4242, kBank, log_level
     };

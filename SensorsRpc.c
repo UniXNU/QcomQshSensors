@@ -474,6 +474,74 @@ static int32_t ram_write(SsrRamFs *fs, SsrOvEntry *ov, uint64_t pos, const uint8
     return SSR_OK;
 }
 
+/* The factory calibration. Without persist the hub writes a new registry from the ROM's json at every start, whose fac_cal groups are
+ * zero bias and unit scale. This phone's own registry goes over the pack before the sensor PD reads it. */
+static void seed_persist(SsrCore *c)
+{
+    static const char kRoot[] = "/mnt/vendor/persist/sensors";
+    uint64_t size = 0;
+    uint32_t files = 0, bytes = 0;
+    if (!c->ops->persist_size || !c->ops->persist_read) return;
+    if (!c->persist.count) {
+        SspHeader h;
+        if (c->persist_table || c->ops->persist_size(CTX, &size) != SsrPackOk) return;
+        if (size < SSP_HEADER || c->ops->persist_read(CTX, 0, c->cfg.bounce, SSP_HEADER)) return;
+        if (ssp_header(c->cfg.bounce, SSP_HEADER, &h) || h.total != size) return;
+        const uint32_t table = ssp_table_bytes(&h);
+        c->persist_table = (uint8_t *)c->ops->alloc(CTX, table);
+        if (!c->persist_table) return;
+        for (uint32_t done = 0; done < table;) {
+            const uint32_t chunk = table - done < SSR_BOUNCE ? table - done : SSR_BOUNCE;
+            if (c->ops->persist_read(CTX, SSP_HEADER + done, c->persist_table + done, chunk)) return;
+            done += chunk;
+        }
+        if (ssp_open(&c->persist, &h, c->persist_table)) {
+            c->persist = (SspPack){0};
+            return;
+        }
+    }
+    SsrRamFs *fs = ram_ensure(c);
+    if (!fs) return;
+    for (uint32_t i = 0; i < c->persist.count; ++i) {
+        SspEntry e;
+        ssp_entry(&c->persist, i, &e);
+        uint32_t n = 0;
+        while (kRoot[n] && e.name[n] == kRoot[n]) ++n;
+        if (kRoot[n] || (e.name[n] && e.name[n] != '/') || e.size > kOvMaxFile || ram_find(c, e.name) >= 0) continue;
+        if ((e.flags & SSP_DIRECTORY) && ssp_find(&c->pack, e.name) >= 0) continue;
+        const int slot = ram_alloc_slot(fs);
+        if (slot < 0) break;
+        SsrOvEntry *ov = &fs->slots[slot];
+        ov->state = OvActive;
+        ov->flags = (e.flags & SSP_DIRECTORY) ? SSP_DIRECTORY : 0;
+        ov->head = (uint16_t)kBlockEnd;
+        ov->open_refs = 0;
+        ov->size = 0;
+        ov->mtime = kDefaultMtime;
+        copy_str(ov->path, sizeof ov->path, e.name);
+        if (e.flags & SSP_DIRECTORY) continue;
+        uint32_t done = 0;
+        while (done < (uint32_t)e.size) {
+            const uint32_t chunk = (uint32_t)e.size - done < SSR_BOUNCE ? (uint32_t)e.size - done : SSR_BOUNCE;
+            if (c->ops->persist_read(CTX, e.offset + done, c->cfg.bounce, chunk) || ram_write(fs, ov, done, c->cfg.bounce, chunk)) break;
+            done += chunk;
+        }
+        if (done < (uint32_t)e.size) {
+            ram_free_blocks(fs, ov);
+            ov->state = OvFree;
+            ov->path[0] = 0;
+            continue;
+        }
+        files++;
+        bytes += done;
+    }
+    SntText t;
+    begin(c, &t, "persist registry");
+    snt_kd(&t, "files", files);
+    snt_kd(&t, "bytes", bytes);
+    end(c);
+}
+
 static void seed_runtime_defaults(SsrCore *c)
 {
     /* Provide read-only SM8550 (Kalama / MTP) /sys/devices/soc0 defaults and writable
@@ -1682,6 +1750,7 @@ static void forget_session(SsrCore *c)
     for (uint32_t i = 0; i < SSR_DIRS; ++i) c->dir[i].used = 0;
     if (c->ram_fs) {
         ram_reset((SsrRamFs *)c->ram_fs);
+        seed_persist(c);
         seed_runtime_defaults(c);
     }
     c->last_missing[0] = 0;
@@ -1876,6 +1945,7 @@ int ssr_core_step(SsrCore *c)
         } else {
             empty_pack(c, rc == SsrPackAbsent ? "no such file" : "unreadable");
         }
+        seed_persist(c);
         seed_runtime_defaults(c);
         c->pack_done = 1;
         c->status.stage = SsrStPack;
