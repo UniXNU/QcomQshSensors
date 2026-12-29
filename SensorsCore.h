@@ -70,6 +70,7 @@ typedef struct {
     uint32_t compass_mode;                   /* 0: calibrated 9-axis fusion (default), 1: legacy akm_rotv */
     int32_t mag_bias_q16[3];                 /* optional PCB hard-iron bias in 16.16 uT */
     uint32_t has_mag_bias;                   /* nonzero: seed compass default_mag_bias from mag_bias_q16 */
+    uint32_t no_camera_gyro_reset;           /* nonzero: leave a silent camera gyro stream alone */
     uint32_t list;
     uint32_t log;                            /* 0 failures, 1 rationed, 2 more */
 } SnsConfig;
@@ -100,8 +101,12 @@ typedef struct {
     uint32_t hw_rate;                        /* actual Hz from SSC_MSG_PHYSICAL_CONFIG_EVENT (float bits) */
     unsigned tries;
     uint64_t retry_at;
+    int unsure;                              /* the last stream request went unanswered: the hub's state may differ from active */
+    int reset;                               /* stop the stream once, then configure it again */
     int failed;                              /* given up until the service restarts */
     uint32_t events, session_events, errors, bad, skipped;
+    uint32_t stream_from;                    /* events when the current stream started */
+    int64_t last_error;                      /* the last SNS_STD_ERROR event */
     int first_logged, quiet_logged;
     uint64_t found_ms, active_since, sample_ms; /* SUID found, stream accepted, last sample (our clock) */
     SnsSample last;
@@ -136,6 +141,7 @@ typedef struct {
     uint32_t compass_demand_us;
     uint32_t camera_gyro_interval_us;        /* dedicated camera EIS gyro demand (0: off; bypasses 100 Hz HID cap) */
     uint32_t camera_gyro_batch_us;           /* optional camera gyro batch period in us (0: unbatched) */
+    uint32_t camera_gyro_resets;             /* streams stopped and configured again because samples ceased */
     uint32_t compass_events;
     int compass_first_logged;
     int32_t last_rotv_acc_logged;

@@ -25,6 +25,9 @@ enum {
     kCameraGyroMinIntervalUs = 2000,     /* 500 Hz safety ceiling matching pick_rate() 500000 mHz cap */
     kCameraGyroMaxIntervalUs = 1000000,  /* 1 Hz floor */
     kCameraGyroMaxBatchUs = 1000000,
+    /* camera.qcom.so (SM8550) NCSHeartbeatMgr: the beat interval is clamped to 20..500 ms (0x178d494), five missed beats only
+     * flush the waiting requests (0x178c404), the sixth resets the connection. */
+    kCameraGyroSilentMs = 6 * 500,
     kCompassMotionIntervalUs = 10000,/* 100 Hz accel+gyro while compass is active: matches akm_rotv internal rate */
     kCompassMinIntervalUs = 20000,   /* cap rotv streaming at 50 Hz */
     kCompassMaxIntervalUs = 100000,  /* floor rotv streaming at 10 Hz when demanded */
@@ -152,12 +155,14 @@ static void restart(SnsCore *c)
     for (unsigned kind = 0; kind < PaganiSensorKinds; ++kind) {
         SnsSensor *s = &c->sensor[kind];
         const uint32_t demand = s->demand_us, events = s->events, errors = s->errors, bad = s->bad, skipped = s->skipped;
+        const int64_t last_error = s->last_error;
         zero(s, sizeof *s);
         s->demand_us = demand;
         s->events = events;
         s->errors = errors;
         s->bad = bad;
         s->skipped = skipped;
+        s->last_error = last_error;
         ssc_attrs_clear(&s->attrs);
     }
     c->loc_found = c->loc_requested = 0;
@@ -593,6 +598,7 @@ static void stream_line(SnsCore *c, unsigned kind, const char *what)
     snt_char(&t, ' ');
     snt_str(&t, what);
     if (s->active == SNS_STREAMING) {snt_str(&t, " hz="); rate_text(&t, s->active_rate);}
+    else if (s->active == SNS_OFF) snt_kd(&t, "n", s->events - s->stream_from);
     snt_kd(&t, "demand_us", s->demand_us);
     if (kind == PaganiSensorGyro && c->camera_gyro_interval_us) {
         snt_kd(&t, "cam_us", c->camera_gyro_interval_us);
@@ -606,6 +612,7 @@ static void sensor_answer(SnsCore *c, unsigned kind, uint32_t msg, int ok, int t
     SnsSensor *s = &c->sensor[kind];
     SntText t;
     const uint64_t at = now(c);
+    const int was_unsure = s->unsure;
     if (msg == SSC_MSG_ATTR_REQ) {
         if (ok) return;                              /* the attributes come in an event */
         s->attr_state = 0;
@@ -617,6 +624,9 @@ static void sensor_answer(SnsCore *c, unsigned kind, uint32_t msg, int ok, int t
         }
         return;
     }
+    s->unsure = timeout;
+    /* A refused stop after a reset or an unanswered request: the hub has no stream to stop. */
+    if (!ok && !timeout && msg == SSC_MSG_DISABLE_REQ && (s->reset || was_unsure)) ok = 1;
     if (ok) {
         const int changed = s->active != s->requested ||
                             s->active_rate != s->requested_rate ||
@@ -626,6 +636,7 @@ static void sensor_answer(SnsCore *c, unsigned kind, uint32_t msg, int ok, int t
         s->active_batch_us = s->requested_batch_us;
         s->tries = 0;
         if (s->active && (changed || !s->active_since)) {
+            if (!s->active_since) s->stream_from = s->events;
             s->active_since = at;
             s->first_logged = 0;
             s->quiet_logged = 0;
@@ -634,6 +645,7 @@ static void sensor_answer(SnsCore *c, unsigned kind, uint32_t msg, int ok, int t
             s->active_since = 0;
             s->active_batch_us = 0;
             s->hw_rate = 0;
+            s->reset = 0;
             if (kind == PaganiSensorRotv && c->rotv_bounce_phase == 1) {
                 c->rotv_bounce_phase = 2;
                 c->rotv_bounce_at = at + kRotvBouncePauseMs;
@@ -705,7 +717,12 @@ static void sensor_step(SnsCore *c, unsigned kind, uint64_t t)
         }
     }
     desired_ex(c, kind, &s->want, &s->want_rate, &s->want_batch_us);
-    if (s->want == s->active &&
+    if (s->reset) {
+        s->want = SNS_OFF;
+        s->want_rate = 0;
+        s->want_batch_us = 0;
+    }
+    if (!s->unsure && s->want == s->active &&
         (s->want != SNS_STREAMING || (s->want_rate == s->active_rate && s->want_batch_us == s->active_batch_us))) {
         return;
     }
@@ -1009,6 +1026,7 @@ static void sensor_event(SnsCore *c, unsigned kind, const SscEvent *e)
         int64_t error = -1;
         ssc_parse_error_event(e->payload, e->length, &error);
         s->errors++;
+        s->last_error = error;
         if (s->errors <= 4 || c->cfg.log >= 2) {
             begin(c, &t, "error event ");
             snt_str(&t, kNames[kind]);
@@ -1258,6 +1276,33 @@ static void timeouts(SnsCore *c, uint64_t t)
     }
 }
 
+/* When the camera's gyro stream counts as dead; 0 while it is off or a request is on its way. */
+static uint64_t camera_gyro_deadline(const SnsCore *c)
+{
+    const SnsSensor *s = &c->sensor[PaganiSensorGyro];
+    if (c->cfg.no_camera_gyro_reset || !c->camera_gyro_interval_us) return 0;
+    if (s->active != SNS_STREAMING || s->reset || s->failed || c->conn[1 + PaganiSensorGyro].pending) return 0;
+    return (s->sample_ms > s->active_since ? s->sample_ms : s->active_since) + kCameraGyroSilentMs;
+}
+
+/* As the camera HAL reconfigures a dead connection with its own settings (ResetConnection, 0x178a270): stop the stream, configure it again. */
+static void camera_gyro_check(SnsCore *c, uint64_t t)
+{
+    const uint64_t deadline = camera_gyro_deadline(c);
+    SnsSensor *s = &c->sensor[PaganiSensorGyro];
+    SntText line;
+    if (!deadline || t < deadline) return;
+    s->reset = 1;
+    c->camera_gyro_resets++;
+    if (c->camera_gyro_resets > 8 && c->camera_gyro_resets % 64) return;
+    begin(c, &line, "camera gyro silent, reset");
+    snt_kd(&line, "count", c->camera_gyro_resets);
+    snt_kd(&line, "n", s->events - s->stream_from);
+    snt_kd(&line, "ms", (int64_t)(t - (deadline - kCameraGyroSilentMs)));
+    snt_kd(&line, "errors", s->errors);
+    end(c);
+}
+
 static void quiet(SnsCore *c, uint64_t t)
 {
     SntText line;
@@ -1310,6 +1355,7 @@ static void step(SnsCore *c)
     }
     timeouts(c, t);
     lookup_step(c, t);
+    camera_gyro_check(c, t);
     for (unsigned kind = 0; kind < PaganiSensorKinds; ++kind) sensor_step(c, kind, t);
     quiet(c, t);
 }
@@ -1339,6 +1385,7 @@ uint32_t sns_core_idle_ms(SnsCore *c)
             if (s->active && s->active_since && !s->quiet_logged) SOONER(s->active_since + kQuietMs);
         }
         if (c->rotv_bounce_phase == 2 && c->rotv_bounce_at > t) SOONER(c->rotv_bounce_at);
+        SOONER(camera_gyro_deadline(c));
         const SnsSensor *rotv = &c->sensor[PaganiSensorRotv];
         if (c->cfg.compass && c->cfg.mode >= 3 && rotv->found && !rotv->failed &&
             rotv->attr_state >= 2 && rotv->active == SNS_OFF && c->rotv_bounce_phase == 0 &&

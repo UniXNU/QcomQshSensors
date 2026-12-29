@@ -9,6 +9,7 @@
  *   bit 5 (32): force 50 Hz motion streaming for bring-up (overridable via fuxisensorshz / fuxi,sensors-hz)
  *   bit 6 (64): publish DeviceMotion compass service (0xff0c/8) backed by ADSP rotv + mag_cal
  *   bit 7 (128): enable Ambient Light Sensor (0xff00/0x04)
+ * `fuxisensorsgyroreset=0` (`fuxi,sensors-gyro-reset`): a silent camera gyro stream is not stopped and configured again.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -640,6 +641,7 @@ fuxi_sensors_start(void)
     gConfig.motion_hz = motion_hz;
     gConfig.als_permille = read_u32_cfg("fuxisensorsalsscale", "fuxi,sensors-als-scale", 1000u);
     if (!gConfig.als_permille || gConfig.als_permille > 100000u) gConfig.als_permille = 1000u;
+    gConfig.no_camera_gyro_reset = !read_u32_cfg("fuxisensorsgyroreset", "fuxi,sensors-gyro-reset", 1u);
     copy_sensor_type(gConfig.type[PaganiSensorAccel], "fuxisensorsaccel", "fuxi,sensors-accel", "accel");
     copy_sensor_type(gConfig.type[PaganiSensorGyro], "fuxisensorsgyro", "fuxi,sensors-gyro", "gyro");
     copy_sensor_type(gConfig.type[PaganiSensorMag], "fuxisensorsmag", "fuxi,sensors-mag", "mag");
