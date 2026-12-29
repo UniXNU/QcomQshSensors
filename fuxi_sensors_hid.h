@@ -99,6 +99,18 @@ int qcom_qsh_gyro_latest(QcomQshGyroSample *out);
 /* 5. Monotonic count of committed gyro samples pushed into the ring (0 if empty). */
 uint32_t qcom_qsh_gyro_sequence(void);
 
+/* How the window reads went. A read that found nothing is counted by where its window lay relative to the ring's samples. */
+typedef struct QcomQshGyroReadStats {
+    uint64_t pushed;                         /* samples put into the ring */
+    uint32_t reads, copied;                  /* windows asked for, samples given */
+    uint32_t before, after, between;         /* empty reads: window older than the ring, newer than its last sample, in a gap */
+    uint64_t empty_start, empty_end, empty_newest; /* the last empty read's window and the newest sample then (ticks) */
+} QcomQshGyroReadStats;
+void qcom_qsh_gyro_read_stats(QcomQshGyroReadStats *out);
+
+/* One text line with the stream's, the requests' and the reads' counters. Returns its length. */
+uint32_t qcom_qsh_gyro_status_text(char *out, uint32_t capacity);
+
 /* Internal glue between fuxi_sensors.c and FuxiSensorsHidLog.c. */
 void fuxi_sensors_gyro_set_demand_handler(fuxi_sensors_camera_gyro_demand_fn handler);
 void fuxi_sensors_gyro_push(uint64_t qtimer_ticks, int32_t wx_q16, int32_t wy_q16, int32_t wz_q16, int32_t status);

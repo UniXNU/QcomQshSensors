@@ -181,6 +181,7 @@ static void *gCamGyroSinkCtx;
 static uint32_t gCamGyroSinkSeq;
 static fuxi_sensors_camera_gyro_demand_fn gCamGyroDemandHandler;
 static uint64_t gCamGyroDemandPacked;
+static QcomQshGyroReadStats gGyroReads;
 
 static uint64_t pack_cam_gyro_demand(uint32_t interval_us, uint32_t batch_us, int enable)
 {
@@ -318,25 +319,54 @@ int qcom_qsh_gyro_camera_demand(uint32_t interval_us, uint32_t batch_us, int ena
     return handler(eff_interval, eff_batch, eff_en);
 }
 
+static uint32_t gyro_read_empty(uint64_t start, uint64_t end, uint64_t oldest, uint64_t newest)
+{
+    uint32_t *const n = end < oldest ? &gGyroReads.before : start > newest ? &gGyroReads.after : &gGyroReads.between;
+    __atomic_fetch_add(n, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGyroReads.empty_start, start, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGyroReads.empty_end, end, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGyroReads.empty_newest, newest, __ATOMIC_RELAXED);
+    return 0u;
+}
+
+void qcom_qsh_gyro_read_stats(QcomQshGyroReadStats *out)
+{
+    out->pushed = __atomic_load_n(&gGyroWriteCount, __ATOMIC_RELAXED);
+    out->reads = __atomic_load_n(&gGyroReads.reads, __ATOMIC_RELAXED);
+    out->copied = __atomic_load_n(&gGyroReads.copied, __ATOMIC_RELAXED);
+    out->before = __atomic_load_n(&gGyroReads.before, __ATOMIC_RELAXED);
+    out->after = __atomic_load_n(&gGyroReads.after, __ATOMIC_RELAXED);
+    out->between = __atomic_load_n(&gGyroReads.between, __ATOMIC_RELAXED);
+    out->empty_start = __atomic_load_n(&gGyroReads.empty_start, __ATOMIC_RELAXED);
+    out->empty_end = __atomic_load_n(&gGyroReads.empty_end, __ATOMIC_RELAXED);
+    out->empty_newest = __atomic_load_n(&gGyroReads.empty_newest, __ATOMIC_RELAXED);
+}
+
 uint32_t qcom_qsh_gyro_read_window(uint64_t t_start_ticks, uint64_t t_end_ticks,
                                    QcomQshGyroSample *out, uint32_t max_out)
 {
     if (!out || max_out == 0u || t_start_ticks > t_end_ticks) return 0u;
+    __atomic_fetch_add(&gGyroReads.reads, 1u, __ATOMIC_RELAXED);
     const uint64_t head = __atomic_load_n(&gGyroWriteCount, __ATOMIC_ACQUIRE);
-    if (head == 0ull) return 0u;
+    if (head == 0ull) return gyro_read_empty(t_start_ticks, t_end_ticks, 0ull, 0ull);
     const uint64_t available = head < (uint64_t)QCOM_QSH_GYRO_RING_SIZE ? head : (uint64_t)QCOM_QSH_GYRO_RING_SIZE;
     const uint64_t oldest = head - available;
     uint32_t copied = 0u;
+    uint64_t first_ticks = 0ull, last_ticks = 0ull;
     for (uint64_t pos = oldest; pos < head && copied < max_out; ++pos) {
         const uint64_t expected_seq = ((pos >> 9) + 1ull) << 1;
         QcomQshGyroSample s;
         uint64_t got_seq = 0ull;
         if (!gyro_slot_read(&gGyroRing[pos & QCOM_QSH_GYRO_RING_MASK], &s, &got_seq)) continue;
         if (got_seq != expected_seq) continue; /* Overwritten by a newer lap during scan. */
+        if (first_ticks == 0ull) first_ticks = s.qtimer_ticks;
+        last_ticks = s.qtimer_ticks;
         if (s.qtimer_ticks >= t_start_ticks && s.qtimer_ticks <= t_end_ticks) {
             out[copied++] = s;
         }
     }
+    if (copied == 0u) return gyro_read_empty(t_start_ticks, t_end_ticks, first_ticks, last_ticks);
+    __atomic_fetch_add(&gGyroReads.copied, copied, __ATOMIC_RELAXED);
     return copied;
 }
 
@@ -465,7 +495,7 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
     absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
     if (now_ns >= gNextSummary) {
         gNextSummary = now_ns + 30000000000ull;
-        printf("[sensors] samples accel %u (%d %d %d) gyro %u mag %u light %u (%d) prox %u (%d) unbound %u\n", gCount[0], gLast[0][0],
+        printf("[sensors] hid samples accel %u (%d %d %d) gyro %u mag %u light %u (%d) prox %u (%d) unbound %u\n", gCount[0], gLast[0][0],
                gLast[0][1], gLast[0][2], gCount[1], gCount[2], gCount[3], gLast[3][0], gCount[4], gLast[4][0], gUnbound);
     }
 }

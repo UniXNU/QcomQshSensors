@@ -70,6 +70,8 @@ static volatile uint32_t gDemand[SNS_HID_KINDS];
 static volatile uint32_t gCamGyroDirty;
 static volatile uint64_t gCamGyroReq;
 static uint64_t gLastHidGyroTs;
+/* Hub timestamp to op_sample(), since the camera's last request, in ticks. Written by the sensors thread only. */
+static struct {uint64_t sum; uint32_t count, last, max;} gGyroDelay;
 static struct fs_slot *gRing;
 static uint32_t gHead, gTail;
 static volatile uint32_t gDropped, gTooLong;
@@ -247,12 +249,27 @@ op_send(void *context, unsigned conn, uint32_t node, uint32_t port, const uint8_
     return qcom_qsh_qrtr_send(gPort[conn], node, port, data, length);
 }
 
+/* The hub stamps its samples with this counter (19.2 MHz). */
+static uint64_t
+fs_qtimer(void)
+{
+    uint64_t t;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
+
 static void
 op_sample(void *context, const SnsSample *s)
 {
     (void)context;
     if (!s) return;
     if (s->kind == PaganiSensorGyro) {
+        const uint64_t late = fs_qtimer() - s->timestamp;
+        const uint32_t delay = late > 0xffffffffull ? 0xffffffffu : (uint32_t)late;
+        gGyroDelay.last = delay;
+        if (delay > gGyroDelay.max) gGyroDelay.max = delay;
+        gGyroDelay.sum += delay;
+        gGyroDelay.count++;
         /* Preserve exact native 19.2 MHz QTimer timestamp & Q16.16 ENU rad/s in lock-free ring BEFORE HID dispatch. */
         fuxi_sensors_gyro_push(s->timestamp, s->value[0], s->value[1], s->value[2], s->status);
         if (!sns_core_gyro_should_dispatch_hid(gCore, s->timestamp, &gLastHidGyroTs)) {
@@ -439,9 +456,42 @@ op_compass(void *context, uint64_t timestamp, const uint8_t report[SNS_COMPASS_R
     }
 }
 
+static uint32_t
+ticks_us(uint64_t ticks)
+{
+    return (uint32_t)(ticks * 10ull / 192ull);
+}
+
+uint32_t
+qcom_qsh_gyro_status_text(char *out, uint32_t capacity)
+{
+    QcomQshGyroReadStats r;
+    if (!out || !capacity || !gCore) return 0;
+    const SnsSensor *s = &gCore->sensor[PaganiSensorGyro];
+    const SnsConn *k = &gCore->conn[1 + PaganiSensorGyro];
+    const uint64_t now = fs_now_ms(NULL);
+    const uint32_t count = gGyroDelay.count;
+    qcom_qsh_gyro_read_stats(&r);
+    const int n = snprintf(out, capacity,
+        "gyro cam_us=%u batch_us=%u active=%d hz=%d hw=%d n=%u total=%u age_ms=%lld delay_us=%u/%u/%u "
+        "req=%u rsp=%u refused=%u timeout=%u reports=%u errors=%u(%lld) bad=%u resets=%u failed=%d unsure=%d "
+        "ring_drop=%u/%u malformed=%u stale=%u "
+        "pushed=%llu reads=%u copied=%u before=%u after=%u between=%u empty=%llu..%llu newest=%llu",
+        gCore->camera_gyro_interval_us, s->active_batch_us, s->active, sfx_milli(s->active_rate) / 1000, sfx_milli(s->hw_rate) / 1000,
+        s->active ? s->events - s->stream_from : 0u, s->events, s->sample_ms ? (long long)(now - s->sample_ms) : -1ll,
+        count ? ticks_us(gGyroDelay.sum / count) : 0u, ticks_us(gGyroDelay.last), ticks_us(gGyroDelay.max),
+        k->requests, k->responses, k->refused, k->timeouts, k->reports, s->errors, (long long)s->last_error, s->bad,
+        gCore->camera_gyro_resets, s->failed, s->unsure, gDropped, gTooLong, gCore->malformed, gCore->stale,
+        (unsigned long long)r.pushed, r.reads, r.copied, r.before, r.after, r.between,
+        (unsigned long long)r.empty_start, (unsigned long long)r.empty_end, (unsigned long long)r.empty_newest);
+    return n < 0 ? 0u : (uint32_t)n < capacity ? (uint32_t)n : capacity - 1u;
+}
+
 static void
 log_summary(void)
 {
+    char text[640];
+    if (qcom_qsh_gyro_status_text(text, sizeof(text))) printf("[sensors] %s\n", text);
     uint32_t dispatched = 0, unbound = 0, restamped = 0;
     fuxi_sensors_hid_counts(&dispatched, &unbound, &restamped);
     if (gCore) {
@@ -557,6 +607,7 @@ sensors_thread(void *arg, wait_result_t wr)
                 const uint32_t batch_us = (uint32_t)((packed >> 24) & 0xffffffull);
                 const uint32_t interval_us = (uint32_t)(packed & 0xffffffull);
                 if (!en) gLastHidGyroTs = 0;
+                else memset(&gGyroDelay, 0, sizeof(gGyroDelay));
                 sns_core_camera_gyro_demand(gCore, interval_us, batch_us, en);
             }
 
