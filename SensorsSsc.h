@@ -38,6 +38,7 @@ enum {
     SSC_MSG_PHYSICAL_CONFIG_EVENT = 768, SSC_MSG_SENSOR_EVENT = 1025,
     SSC_MSG_PROXIMITY_EVENT = 769, SSC_MSG_PROXIMITY_RECURRENT = 1031,
     SSC_MSG_CAL_EVENT = 1022,
+    SSC_MSG_PICKUP_EVENT = 1024,            /* sns_oem1_data {data, status}: the fields of a sensor event */
 };
 /* Attribute ids (sns_std_sensor.proto). */
 enum {

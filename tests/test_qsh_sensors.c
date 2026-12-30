@@ -3,11 +3,9 @@
  *   - Protobuf & QshPosition decoding (SensorsPb.c, QshPosition.h)
  *   - QSH SSC QMI/protobuf SUID, attribute, sensor & proximity event parsing (SensorsSsc.c)
  *   - Fixed-point float32/Q16 conversion & axis mapping (SensorsFixed.c)
- *   - Orientation hysteresis state machine (SensorsOrient.c)
  *   - SSCPACK1 sensor registry pack parsing (SensorsPack.c)
  *   - Proximity HID descriptor (0xff00/0x08 + 0x0c/0x0109), Built-In/Placement=1/NeedsHostState=false
- *     personalities, report packing, qcom_qsh_proximity_state(), ALS 0xff00/0x04 & motion dispatch
- *   - Raise-to-Wake state machine with proximity pocket rejection (FuxiRaiseToWakeCore.h) */
+ *     personalities, report packing, qcom_qsh_proximity_state(), ALS 0xff00/0x04 & motion dispatch */
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -24,7 +22,6 @@
 #include "../SensorsCore.h"
 #include "../SensorsRpc.h"
 #include "../QshPosition.h"
-#include "../FuxiRaiseToWakeCore.h"
 #include "../QcomQshAlsHidCore.h"
 #include "../fuxi_sensors_hid.h"
 
@@ -159,7 +156,7 @@ static void test_ssc_qmi_and_events(void) {
     CHECK(ssc_events_next(&evs, &ev) == 0, "end of events reached cleanly");
 }
 
-static void test_fixed_and_orientation(void) {
+static void test_fixed(void) {
     CHECK(sfx_lux(f32_bits(250.4f), 1000u) == 250u, "sfx_lux 250.4 -> 250");
     CHECK(sfx_pressure_kpa(f32_bits(1013.25f)) > 101 * 65536 && sfx_pressure_kpa(f32_bits(1013.25f)) < 102 * 65536,
           "sfx_pressure_kpa 1013.25 hPa -> ~101.325 kPa Q16");
@@ -171,13 +168,6 @@ static void test_fixed_and_orientation(void) {
     int32_t out[3] = {0};
     sfx_axes_apply(&a, in, out);
     CHECK(out[0] == -200 && out[1] == 100 && out[2] == 300, "sfx_axes_apply remaps axes correctly");
-
-    SnoState st;
-    sno_init(&st);
-    CHECK(sno_update(&st, 0, -65536, 0, 1000u) == -1, "portrait candidate starts holding");
-    CHECK(sno_update(&st, 0, -65536, 0, 1260u) == SNO_PORTRAIT, "portrait commits after SNO_HOLD_MS");
-    CHECK(sno_update(&st, -65536, 0, 0, 1500u) == -1, "landscape-left candidate starts");
-    CHECK(sno_update(&st, -65536, 0, 0, 1760u) == SNO_LANDSCAPE_LEFT, "landscape-left commits after hold");
 }
 
 static void put_le32(uint8_t *p, uint32_t v) {
@@ -570,41 +560,6 @@ static void test_sensors_rpc_defaults_and_reconnect(void) {
     free(core);
     free(bounce);
     free(arena);
-}
-
-static void test_raise_to_wake_and_pocket_rejection(void) {
-    FuxiRaiseToWake rtw;
-    fuxi_rtw_init(&rtw);
-
-    /* Display sleeps at t=1000 ms (grace until 1800 ms). */
-    fuxi_rtw_set_display(&rtw, 0, 1000u);
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 1200u) == 0, "ignored during 800 ms lock grace");
-
-    /* Arm by holding flat on desk (z = -1g) for >= 240 ms after grace. */
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 2000u) == 0, "rest begins at 2000 ms");
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 2250u) == 0 && rtw.state == FUXI_RTW_ARMED, "armed after 250 ms rest");
-
-    /* Scenario A: Lift in pocket (proximity NEAR) -> MUST BE REJECTED! */
-    fuxi_rtw_set_proximity(&rtw, 1);
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 2300u) == 0 && rtw.state == FUXI_RTW_LIFTING, "lift begins");
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 2350u) == 0, "holding view pose (50 ms < 80 ms)");
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 2400u) == 0, "pocket rejection blocks wake when prox_near=1");
-    CHECK(rtw.wake_pulses == 0u && rtw.pocket_rejects == 1u && rtw.state == FUXI_RTW_WAIT_REST,
-          "pocket_rejects incremented and state reset to WAIT_REST");
-
-    /* Scenario B: Proximity FAR -> re-arm at rest, lift to viewing pose -> WAKES cleanly! */
-    fuxi_rtw_set_proximity(&rtw, 0);
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 3000u) == 0, "rest begins at 3000 ms");
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 3260u) == 0 && rtw.state == FUXI_RTW_ARMED, "re-armed");
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 3300u) == 0, "lifting");
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 3400u) == 1, "clean lift-to-view wakes when prox_near=0");
-    CHECK(rtw.wake_pulses == 1u && rtw.state == FUXI_RTW_DISARMED, "wake pulse counted and disarmed until next sleep");
-
-    /* Scenario C: Free-fall / shock rejected. */
-    fuxi_rtw_set_display(&rtw, 0, 6000u);
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 7000u) == 0, "rest start");
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 7300u) == 0 && rtw.state == FUXI_RTW_ARMED, "armed");
-    CHECK(fuxi_rtw_on_accel(&rtw, 0, -200000, 0, 7350u) == 0 && rtw.wake_pulses == 1u, "hard shock (>1.5g) ignored");
 }
 
 static void test_gyro_q16_conversion_and_axes(void) {
@@ -1378,12 +1333,11 @@ static void test_als_corebrightness_channels_hbm_and_wake_replay(void) {
 int main(void) {
     test_protobuf_and_qsh_position();
     test_ssc_qmi_and_events();
-    test_fixed_and_orientation();
+    test_fixed();
     test_sensor_pack();
     test_als_corebrightness_channels_hbm_and_wake_replay();
     test_hid_proximity_als_and_dispatch();
     test_sensors_rpc_defaults_and_reconnect();
-    test_raise_to_wake_and_pocket_rejection();
     test_gyro_q16_conversion_and_axes();
     test_gyro_ring_wraparound_window_and_sink();
     test_gyro_ring_torn_read_protection();

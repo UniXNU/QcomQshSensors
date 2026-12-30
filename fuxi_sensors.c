@@ -30,7 +30,6 @@
 #include "SensorsRpc.h"
 #include "SensorsText.h"
 #include "fuxi_sensors_hid.h"
-#include "FuxiRaiseToWakeCore.h"
 
 typedef struct QcomQshQrtrPort QcomQshQrtrPort;
 typedef void (*QcomQshQrtrReceive)(void *context, uint32_t node, uint32_t from_port, const uint8_t *data, uint32_t length);
@@ -90,8 +89,7 @@ static uint64_t gLastMagBiasSaveMs;
 static uint32_t gTestRotDelaySec;
 static uint32_t gTestRotStage;
 static int gTestRotActive;
-static FuxiRaiseToWake gRtw;
-static int gRtwReady;
+static volatile uint32_t gDisplayOff, gPickupWakes;
 
 static const char kMagBiasDir[] = "/private/var/db";
 static const char kMagBiasPath[] = "/private/var/db/fuxi-mag-bias.bin";
@@ -103,14 +101,6 @@ fs_now_ms(void *context)
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000ull;
-}
-
-void
-fuxi_sensors_display_power(int on)
-{
-    if (on) qcom_qsh_als_wake_replay();
-    if (!gRtwReady) return;
-    fuxi_rtw_set_display(&gRtw, on, fs_now_ms(NULL));
 }
 
 int
@@ -131,6 +121,14 @@ fs_wake(uint32_t bits)
 {
     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gPending);
+}
+
+void
+fuxi_sensors_display_power(int on)
+{
+    if (on) qcom_qsh_als_wake_replay();
+    __atomic_store_n(&gDisplayOff, on ? 0u : 1u, __ATOMIC_RELEASE);
+    if (gStarted) fs_wake(kEvDemand);
 }
 
 static uint32_t
@@ -279,16 +277,6 @@ op_sample(void *context, const SnsSample *s)
     if (s->kind == PaganiSensorProximity) {
         qcom_qsh_proximity_set_state(s->value[0] != 0);
     }
-    if (gRtwReady) {
-        if (s->kind == PaganiSensorProximity) {
-            fuxi_rtw_set_proximity(&gRtw, s->value[0] != 0);
-        } else if (s->kind == PaganiSensorAccel) {
-            if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL))) {
-                printf("[sensors] raise-to-wake #%u (y=%d z=%d)\n", gRtw.wake_pulses, s->value[1], s->value[2]);
-                fuxi_hid_send_wake_pulse();
-            }
-        }
-    }
     fuxi_sensors_hid_dispatch_sample(s->kind, s->timestamp, s->value[0], s->value[1], s->value[2]);
 }
 
@@ -310,6 +298,16 @@ op_orientation(void *context, int state)
     (void)context;
     if (gTestRotActive) return;
     fuxi_sensors_hid_orientation(state);
+}
+
+/* As HyperOS's KeyguardSensorInjector: the gesture is registered while the display is off, and 1 wakes it. */
+static void
+op_pickup(void *context, int value)
+{
+    (void)context;
+    if (value != 1 || !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) return;
+    printf("[sensors] raise-to-wake #%u\n", ++gPickupWakes);
+    fuxi_hid_send_wake_pulse();
 }
 
 /* Kernel VFS hard-iron bias persistence (follows fuxi_sensors_rpc.c + bsd/kern/kern_shutdown.c). */
@@ -487,6 +485,23 @@ qcom_qsh_gyro_status_text(char *out, uint32_t capacity)
     return n < 0 ? 0u : (uint32_t)n < capacity ? (uint32_t)n : capacity - 1u;
 }
 
+/* Each sensor: what iOS asks for (us), the stream (0 off, 1 on change, 2 streaming), its rate (Hz) and its events. */
+uint32_t
+qcom_qsh_sensors_status_text(char *out, uint32_t capacity)
+{
+    if (!out || !capacity || !gCore) return 0;
+    uint32_t at = 0;
+    for (unsigned k = 0; k < PaganiSensorKinds && at < capacity; ++k) {
+        const SnsSensor *s = &gCore->sensor[k];
+        at += (uint32_t)snprintf(out + at, capacity - at, "%s=%s%u/%d/%d/%u ", sns_kind_name(k), s->failed ? "failed," : s->found ? "" : "none,",
+                                 s->demand_us, s->active, sfx_milli(s->active_rate) / 1000, s->events);
+    }
+    if (at < capacity)
+        at += (uint32_t)snprintf(out + at, capacity - at, "compass_us=%u display_off=%d orientation=%d pickup=%d wakes=%u",
+                                 gCore->compass_demand_us, gCore->display_off, gCore->orient_state, gCore->pickup_value, gPickupWakes);
+    return at < capacity ? at : capacity - 1u;
+}
+
 static void
 log_summary(void)
 {
@@ -515,7 +530,7 @@ log_summary(void)
             st.stage, st.error, st.found, st.described, st.streaming, st.reports, total_ev,
             st.events[0], st.events[1], st.events[2], st.events[3], st.events[4],
             st.events[PaganiSensorRotv], st.events[PaganiSensorMagCal],
-            gCore->orient.state,
+            gCore->orient_state,
             sfx_milli(gCore->sensor[PaganiSensorAccel].hw_rate) / 1000,
             sfx_milli(gCore->sensor[PaganiSensorGyro].hw_rate) / 1000,
             dispatched, unbound, restamped, gDropped, gTooLong);
@@ -585,6 +600,8 @@ sensors_thread(void *arg, wait_result_t wr)
                 last_gen = gen;
                 sns_core_server(gCore, up, node, port, inst, gen);
             }
+
+            sns_core_display(gCore, !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE));
 
             /* Apply iOS HID demand changes. */
             uint32_t dirty = __atomic_exchange_n(&gDemandDirty, 0u, __ATOMIC_ACQ_REL);
@@ -670,8 +687,6 @@ fuxi_sensors_start(void)
     if (!mode && !rpc) return;
     gStarted = 1;
     gStartMs = fs_now_ms(NULL);
-    fuxi_rtw_init(&gRtw);
-    gRtwReady = 1;
     gMode = mode;
     gRpcEnabled = (int)rpc;
     gMagPersistEnabled = (int)read_u32_cfg("fuxisensorsmagpersist", "fuxi,sensors-mag-persist", 1u);
@@ -705,6 +720,8 @@ fuxi_sensors_start(void)
         copy_sensor_type(gConfig.type[PaganiSensorRotv], "fuxisensorsrotv", "fuxi,sensors-rotv", "akm_rotv");
         copy_sensor_type(gConfig.type[PaganiSensorMagCal], "fuxisensorsmagcal", "fuxi,sensors-mag-cal", "mag_cal");
     }
+    if (gConfig.orient) copy_sensor_type(gConfig.type[PaganiSensorOrient], "fuxisensorsorient", "fuxi,sensors-orient", "device_orient");
+    if (mode == 3u) copy_sensor_type(gConfig.type[PaganiSensorPickup], "fuxisensorspickup", "fuxi,sensors-pickup", "pickup");
     /* ADSP applies Xiaomi 13 bmi26x_0_platform.orient / ak0991x_0_platform.orient from pack.bin
      * so SSC reports standard Android ENU coordinates; keep identity defaults unless overridden. */
     sfx_axes_identity(&gConfig.axes[0]);
@@ -805,6 +822,7 @@ fuxi_sensors_start(void)
             .sample = op_sample,
             .found = op_found,
             .orientation = op_orientation,
+            .pickup = op_pickup,
             .compass = op_compass,
         };
         sns_core_init(gCore, &kOps, &gConfig);

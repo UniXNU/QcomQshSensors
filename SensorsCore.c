@@ -19,7 +19,6 @@ enum {
     kListLines = 64,
     kIdleMaxMs = 60000,
     kListBit = 1u << PaganiSensorKinds,
-    kOrientIntervalUs = 40000,  /* the accelerometer's slowest rate while the orientation is computed: 25 Hz */
     kMotionMinIntervalUs = 10000,    /* cap iOS motion sensor demand at 100 Hz to avoid 200 Hz flapping */
     kCameraGyroDefaultIntervalUs = 2500, /* 400 Hz camera EIS gyro default */
     kCameraGyroMinIntervalUs = 2000,     /* 500 Hz safety ceiling matching pick_rate() 500000 mHz cap */
@@ -37,7 +36,8 @@ enum {
     kRotvBounceMax = 5,              /* bounded automatic rotv restarts per sensor PD session */
 };
 
-static const char *const kNames[PaganiSensorKinds] = {"accel", "gyro", "mag", "light", "prox", "pressure", "rotv", "mag_cal"};
+static const char *const kNames[PaganiSensorKinds] = {"accel", "gyro", "mag", "light", "prox", "pressure", "rotv", "mag_cal", "orient",
+                                                       "pickup"};
 
 const char *sns_kind_name(unsigned kind)
 {
@@ -195,7 +195,7 @@ void sns_core_init(SnsCore *c, const SnsOps *ops, const SnsConfig *config)
     for (unsigned i = 0; i < PaganiSensorKinds; ++i) c->cfg.type[i][SSC_TYPE_MAX - 1] = 0;
     c->budget = kBudget;
     c->stage = PaganiSensorsStPorts;
-    sno_init(&c->orient);
+    c->orient_state = c->pickup_value = -1;
     restart(c);
     const uint64_t t = now(c);
     c->wait_since = t;
@@ -530,7 +530,6 @@ static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uin
             const uint32_t m_us = 1000000u / c->cfg.motion_hz ? 1000000u / c->cfg.motion_hz : 1;
             if (!interval || interval > m_us) interval = m_us;
         }
-        if (kind == PaganiSensorAccel && c->cfg.orient && (!interval || interval > kOrientIntervalUs)) interval = kOrientIntervalUs;
         if (c->cfg.compass && (c->compass_demand_us || c->cfg.motion_hz)) {
             const uint32_t comp_us = (kind == PaganiSensorMag) ? kCompassMinIntervalUs : kCompassMotionIntervalUs;
             if (!interval || interval > comp_us) interval = comp_us;
@@ -570,12 +569,21 @@ static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uin
         if (!c->cfg.compass || (!c->compass_demand_us && !c->cfg.motion_hz)) return;
         interval = 200000;
         break;
+    case PaganiSensorOrient:
+        if (!c->cfg.orient || c->display_off) return;
+        interval = 200000;
+        break;
+    case PaganiSensorPickup:
+        if (!c->display_off) return;
+        interval = 200000;
+        break;
     default:
         break;
     }
     if (!interval) return;
-    const int on_change_kind = kind == PaganiSensorLight || kind == PaganiSensorProximity || kind == PaganiSensorMagCal;
-    if (described ? s->attrs.stream_type == SSC_STREAM_ON_CHANGE : on_change_kind) {
+    const int on_change_kind = kind == PaganiSensorLight || kind == PaganiSensorProximity || kind >= PaganiSensorMagCal;
+    /* ssc_sensor::create_sensor_config_request in Xiaomi's sensors.ssc.so: every type but streaming gets the on change request. */
+    if (described ? s->attrs.stream_type != SSC_STREAM_STREAMING : on_change_kind) {
         *want = SNS_ON_CHANGE;
         return;
     }
@@ -966,10 +974,6 @@ static void data_event(SnsCore *c, unsigned kind, const SscEvent *e)
         }
     }
     deliver(c, s, &out);
-    if (kind == PaganiSensorAccel && c->cfg.orient) {
-        const int state = sno_update(&c->orient, out.value[0], out.value[1], out.value[2], now(c));
-        if (state >= 0 && c->ops->orientation) c->ops->orientation(CTX, state);
-    }
     if (c->cfg.compass) {
         if (kind == PaganiSensorAccel) {
             sns_compass_set_accel(&c->compass, out.value);
@@ -1004,6 +1008,36 @@ static void proximity_event(SnsCore *c, const SscEvent *e)
     const int changed = s->events && s->last.value[0] != out.value[0];
     deliver(c, s, &out);
     if (changed && c->cfg.log >= 2) sample_line(c, &out, "prox");
+}
+
+/* The hub's device_orient and pickup events: a sensor event's fields, the state in data[0]. */
+static void state_event(SnsCore *c, unsigned kind, const SscEvent *e)
+{
+    SnsSensor *s = &c->sensor[kind];
+    SscSensorEvent ev;
+    SnsSample out;
+    SntText t;
+    if (ssc_parse_sensor_event(e->payload, e->length, &ev) || !ev.count) {s->bad++; c->malformed++; return;}
+    zero(&out, sizeof out);
+    out.kind = kind;
+    out.timestamp = e->timestamp;
+    out.milli[0] = sfx_milli(ev.data[0]);
+    out.value[0] = out.milli[0] / 1000;
+    out.status = (int32_t)ev.status;
+    s->events++;
+    s->session_events++;
+    s->sample_ms = now(c);
+    s->last = out;
+    if (c->cfg.log >= 2) {begin(c, &t, kNames[kind]); snt_kd(&t, " state", out.value[0]); end(c);}
+    if (kind == PaganiSensorPickup) {
+        c->pickup_value = out.value[0];
+        if (c->ops->pickup) c->ops->pickup(CTX, out.value[0]);
+        return;
+    }
+    const int state = sno_from_hub(out.value[0]);
+    if (state == SNO_UNKNOWN) return;
+    c->orient_state = state;
+    if (c->ops->orientation) c->ops->orientation(CTX, state);
 }
 
 static void sensor_event(SnsCore *c, unsigned kind, const SscEvent *e)
@@ -1054,8 +1088,13 @@ static void sensor_event(SnsCore *c, unsigned kind, const SscEvent *e)
         }
         return;
     }
+    case SSC_MSG_PICKUP_EVENT:
+        if (kind == PaganiSensorPickup) state_event(c, kind, e);
+        else s->skipped++;
+        return;
     case SSC_MSG_SENSOR_EVENT:
-        if (kind == PaganiSensorProximity || kind == PaganiSensorMagCal) {s->skipped++; return;}
+        if (kind == PaganiSensorProximity || kind == PaganiSensorMagCal || kind == PaganiSensorPickup) {s->skipped++; return;}
+        if (kind == PaganiSensorOrient) {state_event(c, kind, e); return;}
         if (kind == PaganiSensorRotv) {rotv_event(c, e); return;}
         data_event(c, kind, e);
         return;
@@ -1199,6 +1238,13 @@ void sns_core_demand(SnsCore *c, unsigned kind, uint32_t interval_us)
         return;
     }
     s->demand_us = interval_us;
+    step(c);
+}
+
+void sns_core_display(SnsCore *c, int on)
+{
+    if (c->display_off == !on) return;
+    c->display_off = !on;
     step(c);
 }
 

@@ -58,9 +58,10 @@ enum {
     PaganiSensorsErrTimeout = -60,   /* no answer within the deadline (keeps waiting, the stage stays) */
 };
 
-/* The sensors tracked on the SSC hub (0..5 map directly to HID services; 6..7 feed CLCompass7 device motion). */
+/* The sensors tracked on the SSC hub (0..5 map directly to HID services; 6..7 feed CLCompass7 device motion; 8 is the hub's device
+ * orientation, 9 its pick-up gesture). */
 enum {PaganiSensorAccel = 0, PaganiSensorGyro, PaganiSensorMag, PaganiSensorLight, PaganiSensorProximity, PaganiSensorPressure,
-      PaganiSensorRotv, PaganiSensorMagCal, PaganiSensorKinds};
+      PaganiSensorRotv, PaganiSensorMagCal, PaganiSensorOrient, PaganiSensorPickup, PaganiSensorKinds};
 
 typedef struct {
     int32_t stage, error;

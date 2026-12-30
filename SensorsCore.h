@@ -14,7 +14,8 @@
  *              off, ambient light always (on change), proximity while iOS has a detection mode; changes become new config requests
  *              (513 with the rate, 514 on change, 10 disable) on the sensor's connection
  *   samples    1025 (sensor event), 769/1031 (proximity) converted to iOS units (SensorsFixed.h) with the axis maps, given to the glue;
- *              with the orientation on, the accelerometer always streams (at least 25 Hz) and its samples feed SensorsOrient.h
+ *   on change  the hub's device_orient and pickup sensors, as Xiaomi's sensors.ssc.so uses them (514 without a configuration; events
+ *              1025 and 1024, the state in data[0]): the orientation while the display is on, the pick-up gesture while it is off
  *
  * One request is outstanding per connection: the next goes out after the response (2 s timeout); a refused request is tried again after
  * 1, 2, 4 ... 60 s, a stream refused 8 times in a row is given up until the service restarts. Everything is logged as "[sensors] ..."
@@ -52,8 +53,10 @@ typedef struct {
     void (*sample)(void *context, const SnsSample *s);
     /* A sensor's SUID is known (the glue may then publish an iOS service it only publishes for present hardware, e.g. pressure). */
     void (*found)(void *context, unsigned kind);
-    /* The device orientation changed (SensorsOrient.h; only with SnsConfig.orient). */
+    /* The hub's device orientation (SensorsOrient.h; only with SnsConfig.orient). */
     void (*orientation)(void *context, int state);
+    /* The hub's pick-up gesture: 1 picked up, 2 or 0 put down. */
+    void (*pickup)(void *context, int value);
     /* Fused device-motion compass report (SensorsCompass.h; only with SnsConfig.compass). */
     void (*compass)(void *context, uint64_t timestamp, const uint8_t report[SNS_COMPASS_REPORT_BYTES], int32_t heading_mdeg);
 } SnsOps;
@@ -65,7 +68,7 @@ typedef struct {
     char type[PaganiSensorKinds][SSC_TYPE_MAX];   /* the data types; empty: that kind is not asked for */
     uint32_t motion_hz;                      /* nonzero: the motion sensors stream at this rate without a request */
     uint32_t prox_always;
-    uint32_t orient;                         /* compute the device orientation: the accelerometer stays on */
+    uint32_t orient;                         /* report the hub's device orientation */
     uint32_t compass;                        /* fuse rotv + mag_cal + motion into {0xff0c, 8} compass reports */
     uint32_t compass_mode;                   /* 0: calibrated 9-axis fusion (default), 1: legacy akm_rotv */
     int32_t mag_bias_q16[3];                 /* optional PCB hard-iron bias in 16.16 uT */
@@ -136,7 +139,8 @@ typedef struct {
     unsigned listed;                         /* list lines written */
     uint64_t summary_at;
     uint32_t sent, refused, responses, reports, malformed, unexpected, failures, stale;
-    SnoState orient;
+    int display_off;                         /* the panel is off: the pick-up gesture is wanted, the orientation is not */
+    int orient_state, pickup_value;          /* the last of each (SNO_*; -1 before the first) */
     SnsCompass compass;
     uint32_t compass_demand_us;
     uint32_t camera_gyro_interval_us;        /* dedicated camera EIS gyro demand (0: off; bypasses 100 Hz HID cap) */
@@ -164,6 +168,8 @@ void sns_core_receive(SnsCore *c, unsigned conn, uint32_t node, uint32_t port, c
 void sns_core_demand(SnsCore *c, unsigned kind, uint32_t interval_us);
 /* iOS's request for the {0xff0c, 8} device-motion compass service (microseconds; 0 none). */
 void sns_core_compass_demand(SnsCore *c, uint32_t interval_us);
+/* The panel went on or off. */
+void sns_core_display(SnsCore *c, int on);
 /* Dedicated camera EIS gyro rate demand (bypasses kMotionMinIntervalUs=10000 HID cap; enable=0 releases cleanly). */
 void sns_core_camera_gyro_demand(SnsCore *c, uint32_t interval_us, uint32_t batch_us, int enable);
 /* Effective HID-only gyro interval in us (excluding camera override); 0 when no HID/motion_hz client wants gyro HID. */
